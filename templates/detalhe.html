@@ -3,6 +3,7 @@
 {% block content %}
 
 <div class="rev-header">
+    {% if ficha.projeto %}<a href="{{ url_for('projeto_home', pid=ficha.projeto_id) }}" style="font-size:0.9rem;">← {{ ficha.projeto.nome }}</a>{% endif %}
     <h2>{{ ficha.nome_projeto }}</h2>
     <p>
         {% if ficha.inscricoes_abertas %}<span class="pill">● Inscrições abertas</span>
@@ -13,6 +14,7 @@
 
 <div class="actions" style="justify-content:center;">
     <a class="btn" href="{{ url_for('editar_ficha', fid=ficha.id) }}">✏️ Editar ficha</a>
+    {% if ficha.projeto_id %}<a class="btn ghost" href="{{ url_for('controle_leads', pid=ficha.projeto_id, ficha=ficha.id) }}">📊 Controle de leads</a>{% endif %}
     <a class="btn ghost" href="{{ url_for('inscritos', fid=ficha.id) }}">👥 Ver inscritos</a>
     <a class="btn ghost" href="{{ url_for('exportar_csv', fid=ficha.id) }}">⬇️ Baixar planilha (CSV)</a>
     <form method="post" action="{{ url_for('alternar_status', fid=ficha.id) }}" class="inline">
