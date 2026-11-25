@@ -1295,7 +1295,8 @@ def detalhe_ficha(fid):
     total = ficha.inscricoes.count()
     return render_template("detalhe.html", ficha=ficha, opcoes=opcoes, total=total,
                            pal=montar_paleta(ficha.cor), pendentes=pendentes,
-                           mensagem=mensagem_pronta(ficha), link_dashboard=link_aba(ficha.planilha_id, ficha.gid_dashboard),
+                           mensagem=mensagem_pronta(ficha),
+                           qr_publico=url_for("qrcode_publico", slug=ficha.slug, _external=True), link_dashboard=link_aba(ficha.planilha_id, ficha.gid_dashboard),
                            link_leads=link_aba(ficha.planilha_id, ficha.gid_leads),
                            email_servico=email_conta_servico(),
                            link=url_for("ficha_publica", slug=ficha.slug, _external=True))
@@ -1385,18 +1386,32 @@ def excluir_ficha(fid):
 @app.route("/painel/fichas/<int:fid>/qrcode.png")
 @login_required
 def qrcode_png(fid):
+    return _resposta_qrcode(ficha_do_usuario(fid))
+
+
+def _resposta_qrcode(ficha):
     import qrcode
     from qrcode.image.pure import PyPNGImage
-    ficha = ficha_do_usuario(fid)
     qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=3)
     qr.add_data(url_for("ficha_publica", slug=ficha.slug, _external=True))
     qr.make(fit=True)
     buf = io.BytesIO()
     qr.make_image(image_factory=PyPNGImage).save(buf)
     resp = Response(buf.getvalue(), mimetype="image/png")
+    resp.headers["Cache-Control"] = "public, max-age=600"
     if request.args.get("baixar"):
         resp.headers["Content-Disposition"] = f'attachment; filename="qrcode-{ficha.slug}.png"'
     return resp
+
+
+@app.route("/f/<slug>/qrcode.png")
+def qrcode_publico(slug):
+    """QR Code público da ficha (é só o link dela). Usado na mensagem copiada,
+    para a imagem aparecer quando colada em e-mail, Google Docs, Word etc."""
+    ficha = Ficha.query.filter_by(slug=slug).first_or_404()
+    if ficha.pendente:
+        abort(404)
+    return _resposta_qrcode(ficha)
 
 
 def _filtrar_inscricoes(ficha):
