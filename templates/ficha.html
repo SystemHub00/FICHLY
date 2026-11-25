@@ -67,7 +67,7 @@
             </div>
             {% else %}
             <div class="course-accordion-wrap">
-                <h2 class="accordion-heading">Escolha seu curso ({{ grupos|length }} {{ 'opções disponíveis' if grupos|length != 1 else 'opção disponível' }}):</h2>
+                <h2 class="accordion-heading">Escolha seu curso · {{ grupos|length }} {{ 'opções disponíveis' if grupos|length != 1 else 'opção disponível' }}</h2>
                 <div class="course-accordion">
                     {% for grupo in grupos %}
                     {% set gi = loop.index %}
