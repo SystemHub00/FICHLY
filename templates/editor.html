@@ -166,6 +166,43 @@
         </div>
     </div>
 
+    <!-- PLANILHA -->
+    <div class="form-card" style="margin-top:24px;">
+        <div class="card-title"><span class="step-badge">📊</span> Planilha do Google (Dashboard e Lista de leads)</div>
+        <p class="card-desc">Opcional. Os links entram na mensagem pronta para copiar, e cada nova inscrição é enviada automaticamente para a aba da Lista de leads. Dá para mudar depois em “Editar ficha”.</p>
+        <div class="form-grid">
+            <div class="field full {% if erros.get('planilha') %}error{% endif %}">
+                <label for="planilha">Código ou link da planilha</label>
+                <input type="text" id="planilha" name="planilha" maxlength="300"
+                       placeholder="Ex.: 13klAfI9RjBSjQ3LUNLWgwRxS_CdrrQp1lCWnrzx8knI" value="{{ fd.planilha }}">
+                <div class="helper">É o trecho entre <code>/d/</code> e <code>/edit</code> no link da planilha. Pode colar o link inteiro.</div>
+                {% if erros.get('planilha') %}<span class="error-text">{{ erros['planilha'] }}</span>{% endif %}
+            </div>
+            <div class="field {% if erros.get('aba_dashboard') %}error{% endif %}">
+                <label for="aba_dashboard">📊 Aba do Dashboard</label>
+                <input type="text" id="aba_dashboard" name="aba_dashboard" maxlength="300"
+                       placeholder="Link da aba ou gid (ex.: 2097447582)" value="{{ fd.aba_dashboard }}">
+                <div class="helper">Abra a aba no Google Sheets e copie o link (termina em <code>#gid=...</code>).</div>
+                {% if erros.get('aba_dashboard') %}<span class="error-text">{{ erros['aba_dashboard'] }}</span>{% endif %}
+            </div>
+            <div class="field {% if erros.get('aba_leads') %}error{% endif %}">
+                <label for="aba_leads">📋 Aba da Lista de leads</label>
+                <input type="text" id="aba_leads" name="aba_leads" maxlength="300"
+                       placeholder="Link da aba ou gid (ex.: 472914463)" value="{{ fd.aba_leads }}">
+                <div class="helper">É nessa aba que as inscrições vão entrar, uma por linha.</div>
+                {% if erros.get('aba_leads') %}<span class="error-text">{{ erros['aba_leads'] }}</span>{% endif %}
+            </div>
+            <div class="field full">
+                {% if email_servico %}
+                <div class="banner warn" style="font-size:0.88rem;">Para os leads entrarem na planilha, compartilhe a planilha como <strong>Editor</strong> com:<br>
+                    <code style="user-select:all;">{{ email_servico }}</code></div>
+                {% else %}
+                <div class="banner warn" style="font-size:0.88rem;">O envio automático dos leads ainda não está ligado no servidor (falta a variável <code>GOOGLE_CREDENTIALS_JSON</code> no Render). Os links já funcionam na mensagem pronta.</div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
     <!-- BLOCO 3: LOCAIS -->
     <div class="form-card" style="margin-top:24px;">
         <div class="card-title"><span class="step-badge">3</span> Locais de Aula</div>
