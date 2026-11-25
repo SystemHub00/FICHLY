@@ -359,3 +359,8 @@ a.projeto-card:hover { transform: translateY(-3px); border-color: var(--accent);
 .pendente-botoes { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .aviso-compartilhado { background: #ecfeff; border: 1px solid #a5f3fc; color: #155e75; border-radius: 14px; padding: 10px 14px; font-size: 0.88rem; }
 .status-sel:disabled, .obs[readonly] { cursor: default; opacity: .9; }
+
+/* Paginação */
+.paginacao { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; }
+.pag-botoes { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.pag-atual { font-weight: 700; font-size: 0.88rem; padding: 0 8px; }
