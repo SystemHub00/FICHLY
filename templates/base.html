@@ -12,8 +12,7 @@
     <a class="brand" href="{{ url_for('inicio') }}"><span class="brand-mark">F</span>Fichly</a>
     <nav class="topnav">
         {% if g.user %}
-            <a href="{{ url_for('painel') }}">Minhas fichas</a>
-            <a class="btn small" href="{{ url_for('nova_ficha') }}" style="color:#fff;">+ Nova ficha</a>
+            <a href="{{ url_for('painel') }}">Projetos</a>
             <form method="post" action="{{ url_for('sair') }}" class="inline">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button class="link-btn" type="submit">Sair</button>
