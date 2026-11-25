@@ -26,10 +26,10 @@ from functools import wraps
 from urllib.parse import quote
 
 from flask import (Flask, Response, abort, flash, g, redirect, render_template,
-                   request, session, url_for)
+                   request, session, stream_with_context, url_for)
 from flask_sqlalchemy import SQLAlchemy
 from markupsafe import Markup, escape
-from sqlalchemy import func, inspect, or_, text
+from sqlalchemy import Integer, String, case, cast, func, inspect, literal, or_, select, text, union_all
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -53,8 +53,12 @@ def _database_url():
     if not url:
         pasta = os.path.dirname(os.path.abspath(__file__))
         return "sqlite:///" + os.path.join(pasta, "fichly.db")
-    if url.startswith("postgres://"):  # Render/Heroku usam o prefixo antigo
-        url = "postgresql://" + url[len("postgres://"):]
+    # Render/Heroku entregam "postgres://" ou "postgresql://". Fixamos o driver psycopg (v3),
+    # que é o mesmo em qualquer versão do SQLAlchemy.
+    for prefixo in ("postgres://", "postgresql://"):
+        if url.startswith(prefixo):
+            url = "postgresql+psycopg://" + url[len(prefixo):]
+            break
     return url
 
 
@@ -309,18 +313,49 @@ MIGRACOES = [
     ("inscricoes", "planilha_status", "VARCHAR(10)"),
 ]
 
+# Índices para o Controle de leads ficar rápido com 100 mil+ inscrições
+INDICES = [
+    ("ix_insc_ficha_criado", "inscricoes", "ficha_id, criado_em"),
+    ("ix_insc_ficha_turma_cpf", "inscricoes", "ficha_id, turma_uid, cpf"),
+    ("ix_insc_cpf", "inscricoes", "cpf"),
+    ("ix_insc_telefone", "inscricoes", "telefone"),
+    ("ix_insc_status", "inscricoes", "status"),
+    ("ix_insc_curso", "inscricoes", "curso"),
+    ("ix_insc_criado", "inscricoes", "criado_em"),
+    ("ix_fichas_projeto", "fichas", "projeto_id"),
+]
+
+
+def _executar_sem_falhar(sql, aviso=None):
+    """Roda um comando de estrutura; se outro processo já fez, ignora o erro."""
+    try:
+        with db.engine.begin() as conn:
+            conn.execute(text(sql))
+        if aviso:
+            print(f"[Fichly] {aviso}", flush=True)
+    except Exception as exc:  # outro worker criou ao mesmo tempo
+        print(f"[Fichly] ignorado ({type(exc).__name__}): {sql[:60]}", flush=True)
+
+
 with app.app_context():
-    db.create_all()
+    try:
+        db.create_all()
+    except Exception as exc:
+        print(f"[Fichly] create_all concorrente ignorado: {type(exc).__name__}", flush=True)
     _insp = inspect(db.engine)
     for _tabela, _coluna, _tipo in MIGRACOES:
         if _coluna not in {c["name"] for c in _insp.get_columns(_tabela)}:
-            with db.engine.begin() as _conn:
-                _conn.execute(text(f"ALTER TABLE {_tabela} ADD COLUMN {_coluna} {_tipo}"))
-            print(f"[Fichly] coluna {_tabela}.{_coluna} criada", flush=True)
+            _executar_sem_falhar(f"ALTER TABLE {_tabela} ADD COLUMN {_coluna} {_tipo}",
+                                 f"coluna {_tabela}.{_coluna} criada")
+    for _nome_ix, _tabela, _colunas in INDICES:
+        _executar_sem_falhar(f"CREATE INDEX IF NOT EXISTS {_nome_ix} ON {_tabela} ({_colunas})")
     for _nome in PROJETOS_INICIAIS:
-        if not Projeto.query.filter_by(nome=_nome).first():
-            db.session.add(Projeto(nome=_nome, criado_por="Fichly"))
-    db.session.commit()
+        try:
+            if not Projeto.query.filter_by(nome=_nome).first():
+                db.session.add(Projeto(nome=_nome, criado_por="Fichly"))
+                db.session.commit()
+        except Exception:
+            db.session.rollback()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1434,7 +1469,7 @@ def _filtrar_inscricoes(ficha):
 def inscritos(fid):
     ficha = ficha_do_usuario(fid)
     q, turma, busca = _filtrar_inscricoes(ficha)
-    return render_template("inscritos.html", ficha=ficha, inscricoes=q.all(),
+    return render_template("inscritos.html", ficha=ficha, inscricoes=q.limit(300).all(),
                            opcoes=montar_opcoes(ficha, incluir_encerradas=True),
                            turma_sel=turma, busca=busca, total=ficha.inscricoes.count())
 
@@ -1449,7 +1484,7 @@ def exportar_csv(fid):
     w.writerow(["Data", "Protocolo", "Nome", "Gênero", "CPF", "Nascimento", "Whatsapp",
                 "Email", "CEP", "Bairro", "Local do Curso", "Curso", "Turma", "Dias de Aula",
                 "Horário", "Data de Início", "Encerramento", "Endereço do Curso", "Como Conheceu"])
-    for i in q.all():
+    for i in q.yield_per(1000):
         w.writerow([i.criado_em.strftime("%d/%m/%Y %H:%M:%S") if i.criado_em else "",
                     i.protocolo, i.nome, i.genero, i.cpf, i.nascimento, i.telefone, i.email,
                     i.cep, i.bairro, i.local, i.curso, i.turma, i.dias_aula, i.horario,
@@ -1481,7 +1516,7 @@ ABAS_LEADS = [
     ("dashboard", "Dashboard"), ("portal", "Portal"),
 ]
 EMAILS_SUSPEITOS = ("naoresponde", "nao.responde", "naotem", "teste@", "test@", "sememail", "nenhum@")
-LIMITE_TABELA = 500
+POR_PAGINA = 100
 ORDEM_FAIXAS = ["Até 17", "18 a 24", "25 a 29", "30 a 39", "40 a 49", "50 a 59", "60 ou mais", "Não informado"]
 
 
@@ -1510,9 +1545,10 @@ def filtros_leads():
             ("ficha", "curso", "turma", "status", "bairro", "de", "ate", "q")}
 
 
-def query_leads(pr, f):
-    q = (Inscricao.query.join(Ficha, Inscricao.ficha_id == Ficha.id)
-         .filter(Ficha.projeto_id == pr.id))
+# ── Consultas (tudo é filtrado/contado no banco, nada de carregar 100 mil linhas) ──
+def base_leads(pr, f):
+    ids_fichas = db.session.query(Ficha.id).filter(Ficha.projeto_id == pr.id)
+    q = Inscricao.query.filter(Inscricao.ficha_id.in_(ids_fichas))
     if f["ficha"].isdigit():
         q = q.filter(Inscricao.ficha_id == int(f["ficha"]))
     if f["curso"]:
@@ -1538,19 +1574,79 @@ def query_leads(pr, f):
         if dig:
             cond += [Inscricao.cpf.like(f"%{dig}%"), Inscricao.telefone.like(f"%{dig}%")]
         q = q.filter(or_(*cond))
-    return q.order_by(Inscricao.criado_em.desc())
+    return q
 
 
-def deduplicar(leads):
-    """Uma linha por pessoa por turma (a inscrição mais recente)."""
-    vistos, out = set(), []
-    for i in leads:  # já vem do mais recente para o mais antigo
-        chave = (i.cpf, i.turma_uid)
-        if chave in vistos:
-            continue
-        vistos.add(chave)
-        out.append(i)
+def query_leads(pr, f):
+    return base_leads(pr, f).order_by(Inscricao.criado_em.desc(), Inscricao.id.desc())
+
+
+def q_unicos(base):
+    """Uma inscrição por pessoa por turma (a mais recente) — aba INSCRIÇÕES - FILTRADAS."""
+    ultimos = base.with_entities(func.max(Inscricao.id)).group_by(Inscricao.cpf, Inscricao.turma_uid)
+    return Inscricao.query.filter(Inscricao.id.in_(ultimos.statement))
+
+
+def q_conferencias(base):
+    """Inscrições que pedem atenção (aba 🔍CONFERÊNCIAS)."""
+    cpf_rep = base.with_entities(Inscricao.cpf).group_by(Inscricao.cpf).having(func.count(Inscricao.id) > 1)
+    tel_rep = (base.filter(Inscricao.telefone.isnot(None), Inscricao.telefone != "")
+               .with_entities(Inscricao.telefone).group_by(Inscricao.telefone)
+               .having(func.count(func.distinct(Inscricao.cpf)) > 1))
+    ano_limite = str(datetime.now(TZ).year - 16)
+    return base.filter(or_(
+        Inscricao.cpf.in_(cpf_rep.statement),
+        Inscricao.telefone.in_(tel_rep.statement),
+        *[Inscricao.email.ilike(f"%{e}%") for e in EMAILS_SUSPEITOS],
+        func.substr(Inscricao.nascimento, 7, 4) >= ano_limite,
+    ))
+
+
+def rotulos_conferencia(base, linhas_):
+    """Calcula os motivos só para as linhas mostradas (página ou lote do CSV)."""
+    cpfs = list({i.cpf for i in linhas_ if i.cpf})
+    tels = list({i.telefone for i in linhas_ if i.telefone})
+    por_cpf, por_cpf_turma, por_tel = {}, {}, {}
+    if cpfs:
+        for cpf, turma, n in (base.filter(Inscricao.cpf.in_(cpfs))
+                              .with_entities(Inscricao.cpf, Inscricao.turma_uid, func.count(Inscricao.id))
+                              .group_by(Inscricao.cpf, Inscricao.turma_uid).all()):
+            por_cpf_turma[(cpf, turma)] = n
+            por_cpf.setdefault(cpf, set()).add(turma)
+    if tels:
+        por_tel = dict(base.filter(Inscricao.telefone.in_(tels))
+                       .with_entities(Inscricao.telefone, func.count(func.distinct(Inscricao.cpf)))
+                       .group_by(Inscricao.telefone).all())
+    out = []
+    for i in linhas_:
+        probs = []
+        if por_cpf_turma.get((i.cpf, i.turma_uid), 0) > 1:
+            probs.append(("bad", "Inscrição repetida na mesma turma"))
+        elif len(por_cpf.get(i.cpf, ())) > 1:
+            probs.append(("warn", f"Inscrito em {len(por_cpf[i.cpf])} turmas"))
+        if por_tel.get(i.telefone, 0) > 1:
+            probs.append(("warn", "WhatsApp usado por outro CPF"))
+        if any(e in (i.email or "").lower() for e in EMAILS_SUSPEITOS):
+            probs.append(("warn", "E-mail parece falso"))
+        idade = idade_de(i.nascimento)
+        if idade is not None and idade < 16:
+            probs.append(("warn", f"Menor de 16 anos ({idade})"))
+        out.append((i, probs or [("warn", "Conferir")]))
     return out
+
+
+def paginar(q, por_pagina=POR_PAGINA):
+    try:
+        pag = max(1, int(request.args.get("pag", 1)))
+    except ValueError:
+        pag = 1
+    total = q.order_by(None).count()
+    paginas = max(1, -(-total // por_pagina))
+    pag = min(pag, paginas)
+    itens = q.limit(por_pagina).offset((pag - 1) * por_pagina).all()
+    return itens, {"pag": pag, "paginas": paginas, "total": total,
+                   "de": (pag - 1) * por_pagina + 1 if total else 0,
+                   "ate": min(pag * por_pagina, total)}
 
 
 def turmas_do_projeto(pr):
@@ -1563,100 +1659,123 @@ def turmas_do_projeto(pr):
     return mapa
 
 
-def conferir(leads):
-    """Aponta problemas para a equipe conferir (como a aba 🔍CONFERÊNCIAS)."""
-    por_cpf, por_tel = {}, {}
-    for i in leads:
-        por_cpf.setdefault(i.cpf, []).append(i)
-        if i.telefone:
-            por_tel.setdefault(i.telefone, set()).add(i.cpf)
-    linhas_ = []
-    for i in leads:
-        problemas = []
-        mesmas = por_cpf.get(i.cpf, [])
-        if len([x for x in mesmas if x.turma_uid == i.turma_uid]) > 1:
-            problemas.append(("bad", "Inscrição repetida na mesma turma"))
-        elif len(mesmas) > 1:
-            problemas.append(("warn", f"Inscrito em {len({x.turma_uid for x in mesmas})} turmas"))
-        if len(por_tel.get(i.telefone, ())) > 1:
-            problemas.append(("warn", "WhatsApp usado por outro CPF"))
-        if any(s_ in (i.email or "").lower() for s_ in EMAILS_SUSPEITOS):
-            problemas.append(("warn", "E-mail parece falso"))
-        idade = idade_de(i.nascimento)
-        if idade is not None and idade < 16:
-            problemas.append(("warn", f"Menor de 16 anos ({idade})"))
-        if problemas:
-            linhas_.append((i, problemas))
-    return linhas_
-
-
-def contar(itens, chave, top=None):
+def ordenar(pares, top=None, normalizar=None):
     c = {}
-    for i in itens:
-        k = chave(i) or "Não informado"
-        c[k] = c.get(k, 0) + 1
-    ordenado = sorted(c.items(), key=lambda kv: (-kv[1], kv[0]))
+    for k, v in pares:
+        k = normalizar(k) if normalizar else k
+        k = k if (k is not None and str(k).strip()) else "Não informado"
+        c[k] = c.get(k, 0) + v
+    ordenado = sorted(c.items(), key=lambda kv: (-kv[1], str(kv[0])))
     if top and len(ordenado) > top:
         resto = sum(v for _, v in ordenado[top:])
         ordenado = ordenado[:top] + [("Outros", resto)]
     return ordenado
 
 
-def montar_dashboard(pr, leads_todos, leads_unicos, turmas):
+def _agregados_unicos(base):
+    """Calcula as pessoas únicas UMA vez (CTE) e devolve todas as contagens do
+    dashboard numa única consulta: {dimensão: {valor: quantidade}}."""
     hoje = datetime.now(TZ).date()
-    st = lambda i: i.status or "novo"
-    matric = [i for i in leads_unicos if st(i) == "matriculado"]
-    por_dia = {}
-    for i in leads_todos:
-        if i.criado_em:
-            d = i.criado_em.date()
-            por_dia[d] = por_dia.get(d, 0) + 1
+    nasc = Inscricao.nascimento
+    valido = nasc.like("__/__/____")
+    idade = case((valido, (hoje.year - cast(func.substr(nasc, 7, 4), Integer))
+                  - case((func.substr(nasc, 4, 2).op("||")(func.substr(nasc, 1, 2)) > hoje.strftime("%m%d"), 1), else_=0)),
+                 else_=None)
+    u = q_unicos(base).with_entities(
+        Inscricao.curso.label("curso"), Inscricao.local.label("local"),
+        func.lower(func.trim(Inscricao.bairro)).label("bairro"), Inscricao.genero.label("genero"),
+        Inscricao.como_conheceu.label("como"), Inscricao.ficha_id.label("ficha"),
+        func.coalesce(Inscricao.status, "novo").label("status"), Inscricao.turma_uid.label("turma"),
+        idade.label("idade"),
+    ).cte("u")
+    partes = [select(literal(dim).label("dim"), cast(u.c[dim], String).label("k"), func.count().label("n"))
+              .group_by(u.c[dim]) for dim in ("curso", "local", "bairro", "genero", "como", "ficha", "status", "idade")]
+    partes.append(select(literal("ativos").label("dim"), cast(u.c.turma, String), func.count())
+                  .where(u.c.status != "desistente").group_by(u.c.turma))
+    partes.append(select(literal("matric").label("dim"), cast(u.c.turma, String), func.count())
+                  .where(u.c.status == "matriculado").group_by(u.c.turma))
+    out = {}
+    for dim, k, n in db.session.execute(union_all(*partes)).all():
+        out.setdefault(dim, {})[k] = n
+    return out
+
+
+def montar_dashboard(pr, f, turmas):
+    base = base_leads(pr, f).order_by(None)
+    agora_ = datetime.now(TZ).replace(tzinfo=None)
+    hoje = agora_.date()
+    inicio_hoje = datetime.combine(hoje, datetime.min.time())
+    ag = _agregados_unicos(base)
+    pares = lambda dim: list(ag.get(dim, {}).items())
+
+    status_raw = ag.get("status", {})
+    status = [(STATUS_NOMES[k], status_raw.get(k, 0)) for k, _ in STATUS_LEAD]
+    n_uniq = sum(status_raw.values())
+    matric = status_raw.get("matriculado", 0)
+
+    # totais gerais numa consulta só
+    totais = base.with_entities(
+        func.count(Inscricao.id),
+        func.count(func.distinct(Inscricao.cpf)),
+        func.sum(case((Inscricao.criado_em >= inicio_hoje, 1), else_=0)),
+        func.sum(case((Inscricao.criado_em >= inicio_hoje - timedelta(days=6), 1), else_=0)),
+    ).one()
+    total, pessoas, n_hoje, n_7d = (int(x or 0) for x in totais)
+
+    # inscrições por dia (últimos 30 dias)
+    desde = inicio_hoje - timedelta(days=29)
+    dias = {}
+    for d, n in (base.filter(Inscricao.criado_em >= desde)
+                 .with_entities(func.date(Inscricao.criado_em), func.count(Inscricao.id))
+                 .group_by(func.date(Inscricao.criado_em)).all()):
+        dias[str(d)[:10]] = n
     serie = []
-    if por_dia:
-        inicio_ = max(min(por_dia), hoje - timedelta(days=29))
-        fim_ = max(max(por_dia), inicio_)
-        d = inicio_
-        while d <= fim_:
-            serie.append((d.strftime("%d/%m"), por_dia.get(d, 0)))
+    if dias:
+        d = datetime.strptime(min(dias), "%Y-%m-%d").date()
+        while d <= hoje:
+            serie.append((d.strftime("%d/%m"), dias.get(d.isoformat(), 0)))
             d += timedelta(days=1)
+
+    faixas = {}
+    for idade_, n in pares("idade"):
+        k = faixa_etaria(int(idade_) if idade_ not in (None, "") else None)
+        faixas[k] = faixas.get(k, 0) + n
+    nomes_fichas = {str(i): n for i, n in db.session.query(Ficha.id, Ficha.nome_projeto).filter(Ficha.projeto_id == pr.id).all()}
+
+    ativos, matric_turma = ag.get("ativos", {}), ag.get("matric", {})
     ocupacao = []
-    cont_turma = {}
-    for i in leads_unicos:
-        if st(i) != "desistente":
-            cont_turma[i.turma_uid] = cont_turma.get(i.turma_uid, 0) + 1
     for uid, t in turmas.items():
-        if t["encerrada"] and not cont_turma.get(uid):
+        n = ativos.get(uid, 0)
+        if t["encerrada"] and not n:
             continue
-        n = cont_turma.get(uid, 0)
         ocupacao.append({"turma": t["turma"], "local": t["local"], "inscritos": n, "vagas": t["vagas"],
                          "pct": min(100, round(n * 100 / t["vagas"])) if t["vagas"] else 0,
-                         "matriculados": sum(1 for i in matric if i.turma_uid == uid)})
+                         "matriculados": matric_turma.get(uid, 0)})
     ocupacao.sort(key=lambda x: -x["pct"])
+
     graficos = [
-        ("Por curso", contar(leads_unicos, lambda i: i.curso)),
-        ("Por local", contar(leads_unicos, lambda i: i.local, top=10)),
-        ("Por bairro", contar(leads_unicos, lambda i: (i.bairro or "").strip().title(), top=10)),
-        ("Por faixa etária", sorted(contar(leads_unicos, lambda i: faixa_etaria(idade_de(i.nascimento))),
-                                    key=lambda kv: ORDEM_FAIXAS.index(kv[0]))),
-        ("Por gênero", contar(leads_unicos, lambda i: i.genero)),
-        ("Como conheceu", contar(leads_unicos, lambda i: i.como_conheceu, top=10)),
-        ("Por ficha", contar(leads_unicos, lambda i: i.ficha.nome_projeto)),
+        ("Por curso", ordenar(pares("curso"), top=15)),
+        ("Por local", ordenar(pares("local"), top=10)),
+        ("Por bairro", ordenar(pares("bairro"), top=10, normalizar=lambda b_: (b_ or "").title())),
+        ("Por faixa etária", sorted(faixas.items(), key=lambda kv: ORDEM_FAIXAS.index(kv[0]))),
+        ("Por gênero", ordenar(pares("genero"))),
+        ("Como conheceu", ordenar(pares("como"), top=10)),
+        ("Por ficha", ordenar(pares("ficha"), normalizar=lambda fid: nomes_fichas.get(fid, "—"))),
     ]
-    status = [(STATUS_NOMES[k], sum(1 for i in leads_unicos if st(i) == k)) for k, _ in STATUS_LEAD]
     return {
-        "status_total": sum(v for _, v in status) or 1,
-        "graficos": [(t, itens, max([v for _, v in itens] or [1])) for t, itens in graficos],
         "kpis": [
-            ("Inscrições recebidas", len(leads_todos), "todas as linhas, com repetidas"),
-            ("Pessoas únicas", len({i.cpf for i in leads_todos}), "por CPF"),
-            ("Hoje", sum(1 for i in leads_todos if i.criado_em and i.criado_em.date() == hoje), hoje.strftime("%d/%m")),
-            ("Últimos 7 dias", sum(1 for i in leads_todos if i.criado_em and i.criado_em.date() > hoje - timedelta(days=7)), ""),
-            ("Matriculados", len(matric), f"{round(len(matric) * 100 / len(leads_unicos)) if leads_unicos else 0}% das inscrições filtradas"),
+            ("Inscrições recebidas", total, "todas as linhas, com repetidas"),
+            ("Pessoas únicas", pessoas, "por CPF"),
+            ("Hoje", n_hoje, hoje.strftime("%d/%m")),
+            ("Últimos 7 dias", n_7d, ""),
+            ("Matriculados", matric, f"{round(matric * 100 / n_uniq) if n_uniq else 0}% das inscrições filtradas"),
         ],
         "status": status,
+        "status_total": sum(v for _, v in status) or 1,
         "por_dia": serie,
-        "max_dia": max([v for _, v in serie] or [1]),
+        "max_dia": max([v for _, v in serie] or [1]) or 1,
         "ocupacao": ocupacao,
+        "graficos": [(t_, itens, max([v for _, v in itens] or [1])) for t_, itens in graficos],
     }
 
 
@@ -1666,11 +1785,12 @@ def render_leads(pr, comp=None):
     if aba not in dict(ABAS_LEADS):
         aba = "inscricoes"
     f = filtros_leads()
-    todos = query_leads(pr, f).all()
+    base = base_leads(pr, f)
     turmas = turmas_do_projeto(pr)
     fichas = fichas_aprovadas(pr).order_by(Ficha.nome_projeto).all()
+    ids_fichas = db.session.query(Ficha.id).filter(Ficha.projeto_id == pr.id)
     cursos = sorted({t["curso"] for t in turmas.values()} |
-                    {c for (c,) in db.session.query(Inscricao.curso).join(Ficha).filter(Ficha.projeto_id == pr.id).distinct() if c})
+                    {c for (c,) in db.session.query(Inscricao.curso).filter(Inscricao.ficha_id.in_(ids_fichas)).distinct() if c})
     if comp:
         link_leads = lambda **kw: url_for("leads_compartilhado", token=comp.token, **kw)
         link_csv = lambda **kw: url_for("leads_compartilhado_csv", token=comp.token, **kw)
@@ -1683,25 +1803,28 @@ def render_leads(pr, comp=None):
         pode_editar = True
     ctx = dict(pr=pr, aba=aba, abas=ABAS_LEADS, f=f, fichas=fichas, cursos=cursos,
                turmas=sorted(turmas.items(), key=lambda kv: kv[1]["turma"]),
-               status_lead=STATUS_LEAD, status_nomes=STATUS_NOMES, total=len(todos),
-               limite=LIMITE_TABELA, filtros_ativos=any(f.values()), comp=comp,
+               status_lead=STATUS_LEAD, status_nomes=STATUS_NOMES,
+               total=base.order_by(None).count(), filtros_ativos=any(f.values()), comp=comp,
                link_leads=link_leads, link_csv=link_csv, link_lead=link_lead, pode_editar=pode_editar,
-               base_template="base_externo.html" if comp else "base.html")
+               pag=None, base_template="base_externo.html" if comp else "base.html")
     if aba == "inscricoes":
-        ctx["leads"] = todos
+        ctx["leads"], ctx["pag"] = paginar(query_leads(pr, f))
     elif aba == "filtradas":
-        ctx["leads"] = deduplicar(todos)
+        ctx["leads"], ctx["pag"] = paginar(q_unicos(base).order_by(Inscricao.criado_em.desc(), Inscricao.id.desc()))
     elif aba == "conferencias":
-        ctx["conferencias"] = conferir(todos)
+        linhas_, ctx["pag"] = paginar(q_conferencias(base).order_by(Inscricao.cpf, Inscricao.criado_em.desc()))
+        ctx["conferencias"] = rotulos_conferencia(base, linhas_)
     elif aba == "matriculas":
-        mats = [i for i in deduplicar(todos) if i.status == "matriculado"]
+        q = q_unicos(base).filter(Inscricao.status == "matriculado")
+        itens, ctx["pag"] = paginar(q.order_by(Inscricao.turma, Inscricao.nome), por_pagina=200)
+        por_turma = dict(q.with_entities(Inscricao.turma_uid, func.count(Inscricao.id))
+                         .group_by(Inscricao.turma_uid).all())
         grupos = OrderedDict()
-        for i in sorted(mats, key=lambda x: (x.turma or "", x.nome or "")):
+        for i in itens:
             grupos.setdefault(i.turma_uid, []).append(i)
-        ctx["grupos_matricula"] = [(turmas.get(uid), uid, ls) for uid, ls in grupos.items()]
-        ctx["leads"] = mats
+        ctx["grupos_matricula"] = [(turmas.get(uid), uid, ls, por_turma.get(uid, len(ls))) for uid, ls in grupos.items()]
     elif aba == "dashboard":
-        ctx["dash"] = montar_dashboard(pr, todos, deduplicar(todos), turmas)
+        ctx["dash"] = montar_dashboard(pr, f, turmas)
     elif aba == "portal":
         ctx["contagens"] = dict(db.session.query(Inscricao.ficha_id, func.count(Inscricao.id))
                                 .filter(Inscricao.ficha_id.in_([x.id for x in fichas] or [0]))
@@ -1810,36 +1933,54 @@ def exportar_leads_csv(pid):
 
 
 def gerar_csv_leads(pr):
+    """Gera o CSV aos poucos (streaming), sem carregar tudo na memória."""
     aba = request.args.get("aba", "inscricoes")
-    leads = query_leads(pr, filtros_leads()).all()
-    if aba in ("filtradas", "matriculas"):
-        leads = deduplicar(leads)
-    if aba == "matriculas":
-        leads = [i for i in leads if i.status == "matriculado"]
-    if aba == "conferencias":
-        conf = conferir(leads)
-        leads = [i for i, _ in conf]
-        probs = {i.id: "; ".join(t for _, t in ps) for i, ps in conf}
-    buf = io.StringIO()
-    w = csv.writer(buf, delimiter=";")
+    f = filtros_leads()
+    base = base_leads(pr, f)
+    if aba == "filtradas":
+        q = q_unicos(base).order_by(Inscricao.criado_em.desc(), Inscricao.id.desc())
+    elif aba == "matriculas":
+        q = q_unicos(base).filter(Inscricao.status == "matriculado").order_by(Inscricao.turma, Inscricao.nome)
+    elif aba == "conferencias":
+        q = q_conferencias(base).order_by(Inscricao.cpf, Inscricao.criado_em.desc())
+    else:
+        q = query_leads(pr, f)
+    nomes_fichas = dict(db.session.query(Ficha.id, Ficha.nome_projeto).filter(Ficha.projeto_id == pr.id).all())
     cab = ["Data Envio", "Protocolo", "Nome", "Gênero", "CPF", "Nascimento", "Whatsapp", "Email",
            "CEP", "Bairro", "Local do Curso", "Curso", "Turma", "Dias de Aula", "Horário",
            "Data de Início", "Encerramento", "Endereço do Curso", "Como Conheceu",
-           "Status", "Observação", "Ficha"]
-    if aba == "conferencias":
-        cab.append("Problemas")
-    w.writerow(cab)
-    for i in leads:
-        linha_ = [i.criado_em.strftime("%d/%m/%Y %H:%M:%S") if i.criado_em else "", i.protocolo,
-                  i.nome, i.genero, i.cpf, i.nascimento, i.telefone, i.email, i.cep, i.bairro,
-                  i.local, i.curso, i.turma, i.dias_aula, i.horario, i.data_inicio,
-                  i.encerramento, i.endereco_curso, i.como_conheceu,
-                  STATUS_NOMES.get(i.status or "novo"), i.observacao or "", i.ficha.nome_projeto]
-        if aba == "conferencias":
-            linha_.append(probs.get(i.id, ""))
-        w.writerow(linha_)
+           "Status", "Observação", "Ficha"] + (["Problemas"] if aba == "conferencias" else [])
+
+    def linha_csv(i, probs=None):
+        out = [i.criado_em.strftime("%d/%m/%Y %H:%M:%S") if i.criado_em else "", i.protocolo,
+               i.nome, i.genero, i.cpf, i.nascimento, i.telefone, i.email, i.cep, i.bairro,
+               i.local, i.curso, i.turma, i.dias_aula, i.horario, i.data_inicio,
+               i.encerramento, i.endereco_curso, i.como_conheceu,
+               STATUS_NOMES.get(i.status or "novo"), i.observacao or "", nomes_fichas.get(i.ficha_id, "")]
+        if probs is not None:
+            out.append("; ".join(t for _, t in probs))
+        return out
+
+    def escrever(linhas_):
+        buf = io.StringIO()
+        csv.writer(buf, delimiter=";").writerows(linhas_)
+        return buf.getvalue()
+
+    def gerar():
+        yield "﻿" + escrever([cab])
+        lote = []
+        for i in q.yield_per(1000):
+            lote.append(i)
+            if len(lote) >= 1000:
+                yield escrever(linha_csv(x, p_) for x, p_ in
+                               (rotulos_conferencia(base, lote) if aba == "conferencias" else ((x, None) for x in lote)))
+                lote = []
+        if lote:
+            yield escrever(linha_csv(x, p_) for x, p_ in
+                           (rotulos_conferencia(base, lote) if aba == "conferencias" else ((x, None) for x in lote)))
+
     nome = f"{slugify(pr.nome)}-{aba}-{datetime.now(TZ):%Y%m%d}.csv"
-    return Response("﻿" + buf.getvalue(), mimetype="text/csv; charset=utf-8",
+    return Response(stream_with_context(gerar()), mimetype="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{nome}"'})
 
 
