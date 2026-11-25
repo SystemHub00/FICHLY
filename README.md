@@ -20,6 +20,27 @@ sempre no mesmo modelo, mudando só as informações e a paleta de cores.
   Excel), QR Code, prévia no celular, abrir/fechar inscrições, duplicar e excluir.
 - Editar a ficha a qualquer momento. As inscrições já feitas continuam ligadas às turmas.
 
+## Planilha do Google (Dashboard e Lista de leads)
+No editor de cada ficha há os campos **Código ou link da planilha**, **Aba do Dashboard**
+e **Aba da Lista de leads** (aceitam o link da aba ou só o número do gid). Esses dados
+podem ser mudados depois em "Editar ficha".
+- Os links entram na **mensagem pronta** (QR Code + texto) da página da ficha.
+- Cada nova inscrição é enviada para a aba da Lista de leads, uma linha por inscrição,
+  com 19 colunas: Data, Protocolo, Nome, Gênero, CPF, Nascimento, Whatsapp, Email, CEP,
+  Bairro, Local do Curso, Curso, Turma, Dias de Aula, Horário, Data de Início,
+  Encerramento, Endereço do Curso e Como Conheceu.
+
+Para ligar o envio automático (uma vez só, no Render):
+1. Use a mesma conta de serviço do Google que você já usa no `gsheet_utils`
+   (o arquivo `.json` de credenciais).
+2. No Render, em Environment, crie `GOOGLE_CREDENTIALS_JSON` e cole o conteúdo
+   inteiro do `.json`. Outra opção: em Secret Files, salve como `credentials.json`.
+3. Em cada planilha, clique em Compartilhar e adicione o e-mail da conta de serviço
+   como **Editor**. O editor da ficha mostra qual é esse e-mail.
+
+Se a planilha falhar, a inscrição continua salva na Fichly. Na página da ficha aparece
+o botão "Enviar pendentes" para mandar de novo.
+
 ## Rodar no computador
 ```bash
 pip install -r requirements.txt
