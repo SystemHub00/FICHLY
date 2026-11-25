@@ -5,7 +5,7 @@
     <div>
         <a href="{{ url_for('detalhe_ficha', fid=ficha.id) }}" style="font-size:0.9rem;">← {{ ficha.nome_projeto }}</a>
         <h1>Inscritos</h1>
-        <p>{{ inscricoes|length }} exibido{{ 's' if inscricoes|length != 1 }} de {{ total }} no total</p>
+        <p>{{ inscricoes|length }} exibido{{ 's' if inscricoes|length != 1 }} de {{ total }} no total{% if total > inscricoes|length %} · para ver todos use o <a href="{{ url_for('controle_leads', pid=ficha.projeto_id, ficha=ficha.id) if ficha.projeto_id else '#' }}">Controle de leads</a> ou baixe o CSV{% endif %}</p>
     </div>
     <a class="btn" href="{{ url_for('exportar_csv', fid=ficha.id, turma=turma_sel, q=busca) }}">⬇️ Baixar CSV</a>
 </div>
