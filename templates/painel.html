@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Minhas fichas{% endblock %}
+{% block content %}
+<div class="painel-head">
+    <div>
+        <h1>Olá, {{ g.user.nome.split()[0] }} 👋</h1>
+        <p>{{ fichas|length }} ficha{{ 's' if fichas|length != 1 }} criada{{ 's' if fichas|length != 1 }}</p>
+    </div>
+    <a class="btn" href="{{ url_for('nova_ficha') }}">+ Criar nova ficha</a>
+</div>
+
+{% if not fichas %}
+<div class="form-card vazio">
+    <div class="big">📝</div>
+    <h2>Você ainda não criou nenhuma ficha</h2>
+    <p style="color:var(--muted);max-width:460px;margin:0 auto 20px;">Preencha o formulário com os dados do projeto,
+        locais e turmas — a Fichly gera a ficha de inscrição pronta para compartilhar.</p>
+    <a class="btn" href="{{ url_for('nova_ficha') }}">Criar minha primeira ficha →</a>
+</div>
+{% else %}
+<div class="fichas-grid">
+    {% for f in fichas %}
+    {% set p = paleta(f.cor) %}
+    <div class="ficha-card">
+        <div class="ficha-card-top" style="background:linear-gradient(135deg,hsl({{ p.primary }}) 0%,hsl({{ p.primary_light }}) 100%);">
+            {% if f.logo1 %}<img src="{{ url_for('logo', fid=f.id, n=1) }}" alt="">{% endif %}
+            {% if f.logo2 %}<img src="{{ url_for('logo', fid=f.id, n=2) }}" alt="">{% endif %}
+            {% if not f.logo1 and not f.logo2 %}<span class="sem-logo">{{ f.nome_projeto[:1]|upper }}</span>{% endif %}
+            <span class="pill {{ '' if f.inscricoes_abertas else 'off' }}">{{ 'Aberta' if f.inscricoes_abertas else 'Fechada' }}</span>
+        </div>
+        <div class="ficha-card-body">
+            <h3>{{ f.nome_projeto }}</h3>
+            <div class="meta">{{ f.titulo_limpo }}</div>
+            <div class="meta">👥 <strong>{{ contagens.get(f.id, 0) }}</strong> inscrito{{ 's' if contagens.get(f.id, 0) != 1 }}
+                · 🎓 {{ f.turmas|length }} turma{{ 's' if f.turmas|length != 1 }}</div>
+            <div class="meta">Atualizada em {{ f.atualizado_em|dt }}</div>
+        </div>
+        <div class="ficha-card-actions">
+            <a class="btn small" href="{{ url_for('detalhe_ficha', fid=f.id) }}">Abrir</a>
+            <a class="btn small ghost" href="{{ url_for('editar_ficha', fid=f.id) }}">Editar</a>
+            <a class="btn small ghost" href="{{ url_for('inscritos', fid=f.id) }}">Inscritos</a>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% endif %}
+{% endblock %}
