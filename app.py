@@ -161,6 +161,23 @@ class Projeto(db.Model):
     nome = db.Column(db.String(80), unique=True, nullable=False)
     criado_em = db.Column(db.DateTime, default=agora)
     criado_por = db.Column(db.String(120))
+    token_solicitacao = db.Column(db.String(40), unique=True)   # link p/ pessoas de fora pedirem ficha
+    token_criado_por = db.Column(db.Integer)                     # usuário que gerou o link
+
+
+class Compartilhamento(db.Model):
+    """Link que dá acesso ao Controle de leads de UM projeto, para quem não tem login."""
+    __tablename__ = "compartilhamentos"
+    id = db.Column(db.Integer, primary_key=True)
+    projeto_id = db.Column(db.Integer, db.ForeignKey("projetos.id"), index=True, nullable=False)
+    token = db.Column(db.String(40), unique=True, index=True, nullable=False)
+    nome = db.Column(db.String(120), nullable=False)          # para quem é o link
+    permissao = db.Column(db.String(10), default="ver")       # "ver" ou "editar"
+    ativo = db.Column(db.Boolean, default=True)
+    criado_por = db.Column(db.String(120))
+    criado_em = db.Column(db.DateTime, default=agora)
+    ultimo_acesso = db.Column(db.DateTime)
+    projeto = db.relationship("Projeto", backref=db.backref("compartilhamentos", lazy="dynamic"))
 
 
 class Ficha(db.Model):
@@ -169,6 +186,13 @@ class Ficha(db.Model):
     usuario_id = db.Column(db.Integer, db.ForeignKey("usuarios.id"), index=True, nullable=False)
     projeto_id = db.Column(db.Integer, db.ForeignKey("projetos.id"), index=True)
     projeto = db.relationship("Projeto", backref=db.backref("fichas", lazy="dynamic"))
+    status_aprovacao = db.Column(db.String(20))   # None/"aprovada" = publicada; "pendente" = aguardando revisão
+    solicitante_nome = db.Column(db.String(120))
+    solicitante_contato = db.Column(db.String(160))
+
+    @property
+    def pendente(self):
+        return self.status_aprovacao == "pendente"
     slug = db.Column(db.String(80), unique=True, index=True, nullable=False)
 
     nome_projeto = db.Column(db.String(120), nullable=False)
@@ -275,6 +299,11 @@ MIGRACOES = [
     ("fichas", "gid_leads", "VARCHAR(20)"),
     ("fichas", "projeto_id", "INTEGER"),
     ("inscricoes", "status", "VARCHAR(20)"),
+    ("fichas", "status_aprovacao", "VARCHAR(20)"),
+    ("fichas", "solicitante_nome", "VARCHAR(120)"),
+    ("fichas", "solicitante_contato", "VARCHAR(160)"),
+    ("projetos", "token_solicitacao", "VARCHAR(40)"),
+    ("projetos", "token_criado_por", "INTEGER"),
     ("inscricoes", "observacao", "TEXT"),
     ("inscricoes", "status_em", "TIMESTAMP"),
     ("inscricoes", "planilha_status", "VARCHAR(10)"),
@@ -446,6 +475,7 @@ def csrf_token():
 
 
 app.jinja_env.globals["csrf_token"] = csrf_token
+app.jinja_env.finalize = lambda v: "" if v is None else v   # nunca mostrar "None" nas telas
 
 
 @app.before_request
@@ -963,9 +993,10 @@ def avisar_planilha(ficha):
             flash(f"Atenção, planilha: {problema}. As inscrições continuam salvas aqui na Fichly.", "warn")
 
 
-def render_editor(fd, ficha=None, erros=None, aviso_logo=False):
+def render_editor(fd, ficha=None, erros=None, aviso_logo=False, externo=None):
     return render_template(
-        "editor.html", fd=fd, ficha=ficha, erros=erros or {}, max_mb=MAX_LOGO_MB,
+        "editor.html", fd=fd, ficha=ficha, erros=erros or {}, max_mb=MAX_LOGO_MB, externo=externo,
+        base_template="base_externo.html" if externo else "base.html",
         aviso_logo=aviso_logo, email_servico=email_conta_servico(),
         projetos=Projeto.query.order_by(Projeto.nome).all(),
         link_base=url_for("ficha_publica", slug="x", _external=True)[:-1],
@@ -1049,12 +1080,16 @@ def sair():
 def painel():
     """Depois do login: escolher qual projeto acessar."""
     projetos = Projeto.query.order_by(Projeto.nome).all()
-    n_fichas = dict(db.session.query(Ficha.projeto_id, func.count(Ficha.id)).group_by(Ficha.projeto_id).all())
+    n_fichas = dict(db.session.query(Ficha.projeto_id, func.count(Ficha.id))
+                    .filter(or_(Ficha.status_aprovacao.is_(None), Ficha.status_aprovacao != "pendente"))
+                    .group_by(Ficha.projeto_id).all())
+    n_pend = dict(db.session.query(Ficha.projeto_id, func.count(Ficha.id))
+                  .filter(Ficha.status_aprovacao == "pendente").group_by(Ficha.projeto_id).all())
     n_leads = dict(db.session.query(Ficha.projeto_id, func.count(Inscricao.id))
                    .join(Inscricao, Inscricao.ficha_id == Ficha.id).group_by(Ficha.projeto_id).all())
     sem_projeto = Ficha.query.filter(Ficha.projeto_id.is_(None)).order_by(Ficha.nome_projeto).all()
     return render_template("projetos.html", projetos=projetos, n_fichas=n_fichas,
-                           n_leads=n_leads, sem_projeto=sem_projeto)
+                           n_leads=n_leads, n_pend=n_pend, sem_projeto=sem_projeto)
 
 
 @app.route("/projetos/novo", methods=["POST"])
@@ -1074,6 +1109,10 @@ def novo_projeto():
     return redirect(url_for("painel"))
 
 
+def fichas_aprovadas(pr):
+    return pr.fichas.filter(or_(Ficha.status_aprovacao.is_(None), Ficha.status_aprovacao != "pendente"))
+
+
 def projeto_ou_404(pid):
     pr = db.session.get(Projeto, pid)
     if not pr:
@@ -1085,12 +1124,94 @@ def projeto_ou_404(pid):
 @login_required
 def projeto_home(pid):
     pr = projeto_ou_404(pid)
-    fichas = pr.fichas.order_by(Ficha.atualizado_em.desc()).all()
+    fichas = fichas_aprovadas(pr).order_by(Ficha.atualizado_em.desc()).all()
+    pendentes = pr.fichas.filter(Ficha.status_aprovacao == "pendente").order_by(Ficha.criado_em.desc()).all()
     contagens = dict(db.session.query(Inscricao.ficha_id, func.count(Inscricao.id))
                      .filter(Inscricao.ficha_id.in_([f.id for f in fichas] or [0]))
                      .group_by(Inscricao.ficha_id).all())
+    link_solic = (url_for("solicitar_ficha", token=pr.token_solicitacao, _external=True)
+                  if pr.token_solicitacao else None)
     return render_template("projeto.html", pr=pr, fichas=fichas, contagens=contagens,
+                           pendentes=pendentes, link_solic=link_solic,
                            total_leads=sum(contagens.values()), paleta=montar_paleta)
+
+
+# ── Link de solicitação de ficha (pessoa de fora preenche, equipe aprova) ─────
+@app.route("/p/<int:pid>/solicitacao/link", methods=["POST"])
+@login_required
+def gerar_link_solicitacao(pid):
+    pr = projeto_ou_404(pid)
+    if request.form.get("acao") == "desativar":
+        pr.token_solicitacao = None
+        flash("Link de solicitação desativado. Quem tiver o link antigo não consegue mais enviar.", "success")
+    else:
+        pr.token_solicitacao = secrets.token_urlsafe(16)
+        pr.token_criado_por = g.user.id
+        flash("Novo link de solicitação gerado. O link anterior (se havia) parou de funcionar.", "success")
+    db.session.commit()
+    return redirect(url_for("projeto_home", pid=pid))
+
+
+def projeto_por_token(token):
+    pr = Projeto.query.filter_by(token_solicitacao=token).first() if token else None
+    if not pr:
+        abort(404)
+    return pr
+
+
+@app.route("/s/<token>", methods=["GET", "POST"])
+def solicitar_ficha(token):
+    """Formulário de criação de ficha para quem NÃO tem login. Vira uma ficha pendente."""
+    pr = projeto_por_token(token)
+    if request.method == "GET":
+        fd = form_vazio()
+        fd["projeto_id"] = str(pr.id)
+        return render_editor(fd, externo=pr)
+    fd = ler_formulario_editor(request)
+    fd["projeto_id"] = str(pr.id)
+    fd["slug"] = ""
+    fd["planilha"] = fd["aba_dashboard"] = fd["aba_leads"] = ""
+    fd["inscricoes_abertas"] = True
+    fd["solicitante_nome"] = request.form.get("solicitante_nome", "").strip()[:120]
+    fd["solicitante_contato"] = request.form.get("solicitante_contato", "").strip()[:160]
+    erros = validar_editor(fd)
+    if len(fd["solicitante_nome"]) < 3:
+        erros["solicitante_nome"] = "Informe seu nome."
+    if len(fd["solicitante_contato"]) < 8:
+        erros["solicitante_contato"] = "Informe seu WhatsApp ou e-mail."
+    try:
+        logo1 = ler_logo(request.files.get("logo1_file"))
+        logo2 = ler_logo(request.files.get("logo2_file"))
+    except ValueError as exc:
+        erros["logo"] = str(exc)
+        logo1 = logo2 = None
+    if erros:
+        enviou_logo = any(request.files.get(k) and request.files[k].filename
+                          for k in ("logo1_file", "logo2_file"))
+        return render_editor(fd, erros=erros, aviso_logo=enviou_logo, externo=pr)
+    dono = db.session.get(Usuario, pr.token_criado_por or 0) or Usuario.query.order_by(Usuario.id).first()
+    ficha = Ficha(usuario_id=dono.id, status_aprovacao="pendente",
+                  solicitante_nome=fd["solicitante_nome"], solicitante_contato=fd["solicitante_contato"])
+    aplicar_na_ficha(ficha, fd)
+    if logo1:
+        ficha.logo1, ficha.logo1_mime, ficha.logo1_nome = logo1
+    if logo2:
+        ficha.logo2, ficha.logo2_mime, ficha.logo2_nome = logo2
+    db.session.add(ficha)
+    db.session.commit()
+    return render_template("solicitacao_enviada.html", pr=pr, ficha=ficha)
+
+
+@app.route("/painel/fichas/<int:fid>/aprovar", methods=["POST"])
+@login_required
+def aprovar_ficha(fid):
+    ficha = ficha_do_usuario(fid)
+    ficha.status_aprovacao = "aprovada"
+    ficha.atualizado_em = agora()
+    db.session.commit()
+    flash("✅ Ficha APROVADA e publicada. O link já está funcionando.", "success")
+    avisar_planilha(ficha)
+    return redirect(url_for("detalhe_ficha", fid=fid))
 
 
 @app.route("/painel/nova", methods=["GET", "POST"])
@@ -1420,7 +1541,7 @@ def deduplicar(leads):
 def turmas_do_projeto(pr):
     """uid -> dados da turma (curso, local, vagas...), de todas as fichas do projeto."""
     mapa = {}
-    for f in pr.fichas.all():
+    for f in fichas_aprovadas(pr).all():
         for op in montar_opcoes(f, incluir_encerradas=True):
             op["ficha"] = f.nome_projeto
             mapa[op["id"]] = op
@@ -1524,23 +1645,33 @@ def montar_dashboard(pr, leads_todos, leads_unicos, turmas):
     }
 
 
-@app.route("/p/<int:pid>/leads")
-@login_required
-def controle_leads(pid):
-    pr = projeto_ou_404(pid)
+def render_leads(pr, comp=None):
+    """comp = Compartilhamento quando o acesso é por link (sem login)."""
     aba = request.args.get("aba", "inscricoes")
     if aba not in dict(ABAS_LEADS):
         aba = "inscricoes"
     f = filtros_leads()
     todos = query_leads(pr, f).all()
     turmas = turmas_do_projeto(pr)
-    fichas = pr.fichas.order_by(Ficha.nome_projeto).all()
+    fichas = fichas_aprovadas(pr).order_by(Ficha.nome_projeto).all()
     cursos = sorted({t["curso"] for t in turmas.values()} |
                     {c for (c,) in db.session.query(Inscricao.curso).join(Ficha).filter(Ficha.projeto_id == pr.id).distinct() if c})
+    if comp:
+        link_leads = lambda **kw: url_for("leads_compartilhado", token=comp.token, **kw)
+        link_csv = lambda **kw: url_for("leads_compartilhado_csv", token=comp.token, **kw)
+        link_lead = lambda iid: url_for("atualizar_lead_compartilhado", token=comp.token, iid=iid)
+        pode_editar = comp.permissao == "editar"
+    else:
+        link_leads = lambda **kw: url_for("controle_leads", pid=pr.id, **kw)
+        link_csv = lambda **kw: url_for("exportar_leads_csv", pid=pr.id, **kw)
+        link_lead = lambda iid: url_for("atualizar_lead", pid=pr.id, iid=iid)
+        pode_editar = True
     ctx = dict(pr=pr, aba=aba, abas=ABAS_LEADS, f=f, fichas=fichas, cursos=cursos,
                turmas=sorted(turmas.items(), key=lambda kv: kv[1]["turma"]),
                status_lead=STATUS_LEAD, status_nomes=STATUS_NOMES, total=len(todos),
-               limite=LIMITE_TABELA, filtros_ativos=any(f.values()))
+               limite=LIMITE_TABELA, filtros_ativos=any(f.values()), comp=comp,
+               link_leads=link_leads, link_csv=link_csv, link_lead=link_lead, pode_editar=pode_editar,
+               base_template="base_externo.html" if comp else "base.html")
     if aba == "inscricoes":
         ctx["leads"] = todos
     elif aba == "filtradas":
@@ -1564,10 +1695,7 @@ def controle_leads(pid):
     return render_template("leads.html", **ctx)
 
 
-@app.route("/p/<int:pid>/leads/<int:iid>", methods=["POST"])
-@login_required
-def atualizar_lead(pid, iid):
-    pr = projeto_ou_404(pid)
+def salvar_lead(pr, iid):
     insc = db.session.get(Inscricao, iid)
     if not insc or insc.ficha.projeto_id != pr.id:
         abort(404)
@@ -1578,17 +1706,95 @@ def atualizar_lead(pid, iid):
     if "observacao" in request.form:
         insc.observacao = request.form.get("observacao", "").strip()[:1000]
     db.session.commit()
-    if request.headers.get("X-Requested-With") == "fetch":
-        return {"ok": True, "status": insc.status or "novo"}
-    destino = request.form.get("voltar", "")
-    return redirect(destino if destino.startswith("/") and not destino.startswith("//")
-                    else url_for("controle_leads", pid=pid))
+    return {"ok": True, "status": insc.status or "novo"}
+
+
+@app.route("/p/<int:pid>/leads")
+@login_required
+def controle_leads(pid):
+    return render_leads(projeto_ou_404(pid))
+
+
+@app.route("/p/<int:pid>/leads/<int:iid>", methods=["POST"])
+@login_required
+def atualizar_lead(pid, iid):
+    return salvar_lead(projeto_ou_404(pid), iid)
+
+
+# ── Compartilhar o Controle de leads ─────────────────────────────────────────
+@app.route("/p/<int:pid>/compartilhar", methods=["GET", "POST"])
+@login_required
+def compartilhar_leads(pid):
+    pr = projeto_ou_404(pid)
+    if request.method == "POST":
+        acao = request.form.get("acao")
+        if acao == "criar":
+            nome = request.form.get("nome", "").strip()[:120]
+            perm = request.form.get("permissao")
+            if len(nome) < 2:
+                flash("Diga para quem é o link (ex.: Maria - coordenação).", "error")
+            else:
+                c = Compartilhamento(projeto_id=pr.id, token=secrets.token_urlsafe(18), nome=nome,
+                                     permissao="editar" if perm == "editar" else "ver", criado_por=g.user.nome)
+                db.session.add(c)
+                db.session.commit()
+                flash(f"Link criado para {nome}. Copie e envie abaixo.", "success")
+        else:
+            c = db.session.get(Compartilhamento, int(request.form.get("cid") or 0))
+            if not c or c.projeto_id != pr.id:
+                abort(404)
+            if acao == "permissao":
+                c.permissao = "editar" if request.form.get("permissao") == "editar" else "ver"
+                flash(f"{c.nome} agora {'pode editar' if c.permissao == 'editar' else 'só pode ver'}.", "success")
+            elif acao == "revogar":
+                c.ativo = False
+                flash(f"Acesso de {c.nome} revogado. O link parou de funcionar.", "success")
+            elif acao == "reativar":
+                c.ativo = True
+                flash(f"Acesso de {c.nome} reativado.", "success")
+            db.session.commit()
+        return redirect(url_for("compartilhar_leads", pid=pid))
+    comps = pr.compartilhamentos.order_by(Compartilhamento.ativo.desc(), Compartilhamento.criado_em.desc()).all()
+    links = {c.id: url_for("leads_compartilhado", token=c.token, _external=True) for c in comps}
+    return render_template("compartilhar.html", pr=pr, comps=comps, links=links)
+
+
+def compartilhamento_ou_404(token):
+    c = Compartilhamento.query.filter_by(token=token, ativo=True).first()
+    if not c:
+        abort(404)
+    return c
+
+
+@app.route("/c/<token>")
+def leads_compartilhado(token):
+    c = compartilhamento_ou_404(token)
+    c.ultimo_acesso = agora()
+    db.session.commit()
+    return render_leads(c.projeto, comp=c)
+
+
+@app.route("/c/<token>/leads/<int:iid>", methods=["POST"])
+def atualizar_lead_compartilhado(token, iid):
+    c = compartilhamento_ou_404(token)
+    if c.permissao != "editar":
+        abort(403)
+    return salvar_lead(c.projeto, iid)
+
+
+@app.route("/c/<token>/leads.csv")
+def leads_compartilhado_csv(token):
+    c = compartilhamento_ou_404(token)
+    return gerar_csv_leads(c.projeto)
 
 
 @app.route("/p/<int:pid>/leads.csv")
 @login_required
 def exportar_leads_csv(pid):
-    pr = projeto_ou_404(pid)
+    return gerar_csv_leads(projeto_ou_404(pid))
+
+
+def gerar_csv_leads(pr):
     aba = request.args.get("aba", "inscricoes")
     leads = query_leads(pr, filtros_leads()).all()
     if aba in ("filtradas", "matriculas"):
@@ -1668,6 +1874,8 @@ def render_ficha(ficha, etapa, form=None, erro=None):
 @app.route("/f/<slug>")
 def ficha_publica(slug):
     ficha = Ficha.query.filter_by(slug=slug).first_or_404()
+    if ficha.pendente and not g.user:   # quem tem login vê a prévia para revisar
+        abort(404)
     session.pop(_wkey(slug), None)
     return render_ficha(ficha, "inicio")
 
@@ -1675,7 +1883,7 @@ def ficha_publica(slug):
 @app.route("/f/<slug>/inscricao", methods=["GET", "POST"])
 def ficha_inscricao(slug):
     ficha = Ficha.query.filter_by(slug=slug).first_or_404()
-    if request.method == "GET" or not ficha.inscricoes_abertas:
+    if request.method == "GET" or not ficha.inscricoes_abertas or ficha.pendente:
         return redirect(url_for("ficha_publica", slug=slug))
 
     chave = _wkey(slug)
@@ -1787,6 +1995,12 @@ def ficha_confirmacao(slug):
 def erro_400(_e):
     return render_template("erro.html", titulo="Sessão expirada",
                            mensagem="Recarregue a página e tente novamente."), 400
+
+
+@app.errorhandler(403)
+def erro_403(_e):
+    return render_template("erro.html", titulo="Sem permissão",
+                           mensagem="Este link é só para visualizar."), 403
 
 
 @app.errorhandler(404)
