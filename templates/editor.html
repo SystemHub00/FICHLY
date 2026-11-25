@@ -22,8 +22,17 @@
         <div class="card-title"><span class="step-badge">1</span> Dados do Projeto</div>
         <p class="card-desc">Informações que aparecem no topo da ficha de inscrições.</p>
         <div class="form-grid">
+            <div class="field full {% if erros.get('projeto_id') %}error{% endif %}">
+                <label for="projeto_id">Projeto *</label>
+                <select id="projeto_id" name="projeto_id">
+                    <option value="">— Escolha o projeto —</option>
+                    {% for pr in projetos %}<option value="{{ pr.id }}" {{ 'selected' if fd.projeto_id|string == pr.id|string }}>{{ pr.nome }}</option>{% endfor %}
+                </select>
+                <div class="helper">Os leads desta ficha aparecem no Controle de leads do projeto.</div>
+                {% if erros.get('projeto_id') %}<span class="error-text">{{ erros['projeto_id'] }}</span>{% endif %}
+            </div>
             <div class="field {% if erros.get('nome_projeto') %}error{% endif %}">
-                <label for="nome_projeto">Nome do projeto *</label>
+                <label for="nome_projeto">Nome da ficha *</label>
                 <input type="text" id="nome_projeto" name="nome_projeto" maxlength="120"
                        placeholder="Ex.: Qualifica Fortaleza" value="{{ fd.nome_projeto }}">
                 {% if erros.get('nome_projeto') %}<span class="error-text">{{ erros['nome_projeto'] }}</span>{% endif %}
@@ -287,7 +296,7 @@
 
     <div class="form-card" style="margin-top:24px;">
         <div class="actions">
-            <a class="btn ghost" href="{{ url_for('detalhe_ficha', fid=ficha.id) if ficha else url_for('painel') }}">Cancelar</a>
+            <a class="btn ghost" href="{{ url_for('detalhe_ficha', fid=ficha.id) if ficha else (url_for('projeto_home', pid=fd.projeto_id|int) if fd.projeto_id else url_for('painel')) }}">Cancelar</a>
             <button type="submit" class="submit-button">{{ 'Salvar alterações ✓' if ficha else 'Gerar ficha →' }}</button>
         </div>
     </div>
