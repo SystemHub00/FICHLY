@@ -59,8 +59,10 @@
             <button type="button" class="btn small ghost" onclick="copiarTexto(this)">Copiar só a mensagem</button>
             <button type="button" class="btn small ghost" onclick="copiarQR(this)">Copiar só o QR Code</button>
         </div>
-        <p class="helper">No WhatsApp Web: cole primeiro o QR Code (vira imagem) e depois a mensagem como legenda.
-            “Copiar QR Code + mensagem” funciona bem em e-mail, Google Docs e Word.
+        <p class="helper"><strong>No WhatsApp:</strong> clique em “Copiar só o QR Code”, cole na conversa (Ctrl+V) e depois clique em
+            “Copiar só a mensagem” e cole como legenda da imagem. O WhatsApp não aceita imagem e texto colados de uma vez.
+            <br><strong>E-mail, Google Docs e Word:</strong> “Copiar QR Code + mensagem” cola os dois juntos.
+            <br>Também dá para <a href="{{ url_for('qrcode_png', fid=ficha.id, baixar=1) }}">baixar o QR Code</a> e anexar.
             {% if not ficha.planilha_id %}<br>Para incluir os links do Dashboard e da Lista de leads, preencha a planilha em <a href="{{ url_for('editar_ficha', fid=ficha.id) }}">Editar ficha</a>.{% endif %}</p>
     </div>
 </div>
@@ -201,28 +203,43 @@
 function feito(btn, txt){ const o = btn.textContent; btn.textContent = txt || 'Copiado ✓'; setTimeout(() => btn.textContent = o, 1800); }
 function falhou(btn){ feito(btn, 'Não deu — copie manualmente'); }
 function textoMsg(){ return document.getElementById('texto-msg').textContent; }
-async function qrBlob(){ return await (await fetch(document.getElementById('qr-msg').src)).blob(); }
+async function qrBlob(){
+    const r = await fetch(document.getElementById('qr-msg').src, {credentials: 'same-origin'});
+    if (!r.ok) throw new Error('qr');
+    const b = await r.blob();
+    return b.type === 'image/png' ? b : new Blob([b], {type: 'image/png'});
+}
 async function copiarTexto(btn){
     try { await navigator.clipboard.writeText(textoMsg()); feito(btn); }
     catch(e){ const r = document.createRange(); r.selectNodeContents(document.getElementById('texto-msg'));
               getSelection().removeAllRanges(); getSelection().addRange(r); document.execCommand('copy') ? feito(btn) : falhou(btn); }
 }
 async function copiarQR(btn){
-    try { await navigator.clipboard.write([new ClipboardItem({'image/png': qrBlob()})]); feito(btn); }
+    try { await navigator.clipboard.write([new ClipboardItem({'image/png': qrBlob()})]); feito(btn, 'QR copiado ✓ — cole com Ctrl+V'); }
     catch(e){ falhou(btn); }
 }
 async function copiarTudo(btn){
+    const texto = textoMsg();
+    const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    const html = '<img src="{{ qr_publico }}" width="220" height="220" alt="QR Code da ficha"><br><br>' + esc(texto).replace(/\n/g,'<br>');
     try {
-        const blob = await qrBlob();
-        const b64 = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
-        const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-        const html = `<img src="${b64}" width="200" height="200"><br><br>` + esc(textoMsg()).replace(/\n/g,'<br>');
+        const png = await qrBlob();
+        // imagem de verdade (WhatsApp, Telegram, Paint…) + versão formatada (e-mail, Docs, Word) + texto puro
         await navigator.clipboard.write([new ClipboardItem({
-            'text/html': new Blob([html], {type:'text/html'}),
-            'text/plain': new Blob(['[QR CODE]\n\n' + textoMsg()], {type:'text/plain'})
+            'image/png': png,
+            'text/html': new Blob([html], {type: 'text/html'}),
+            'text/plain': new Blob([texto], {type: 'text/plain'})
         })]);
-        feito(btn);
-    } catch(e){ copiarTexto(btn); }
+        feito(btn, 'Copiado ✓ (QR + mensagem)');
+    } catch(e) {
+        try {   // navegadores que não aceitam imagem + texto juntos
+            await navigator.clipboard.write([new ClipboardItem({
+                'text/html': new Blob([html], {type: 'text/html'}),
+                'text/plain': new Blob([texto], {type: 'text/plain'})
+            })]);
+            feito(btn, 'Copiado ✓ (QR como imagem online)');
+        } catch(e2) { copiarTexto(btn); }
+    }
 }
 function copiarLink(btn){
     const el = document.getElementById('link-ficha');
