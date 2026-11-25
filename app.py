@@ -14,9 +14,13 @@ import json
 import os
 import re
 import secrets
+import threading
+import time
+import traceback
 import unicodedata
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from urllib.parse import quote
@@ -25,7 +29,7 @@ from flask import (Flask, Response, abort, flash, g, redirect, render_template,
                    request, session, url_for)
 from flask_sqlalchemy import SQLAlchemy
 from markupsafe import Markup, escape
-from sqlalchemy import func, or_
+from sqlalchemy import func, inspect, or_, text
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -167,6 +171,9 @@ class Ficha(db.Model):
     idade_minima = db.Column(db.Integer, default=16)
     restringir_email = db.Column(db.Boolean, default=False)
     inscricoes_abertas = db.Column(db.Boolean, default=True)
+    planilha_id = db.Column(db.String(200))
+    gid_dashboard = db.Column(db.String(20))
+    gid_leads = db.Column(db.String(20))
 
     locais_json = db.Column(db.Text, default="[]")
     turmas_json = db.Column(db.Text, default="[]")
@@ -236,12 +243,169 @@ class Inscricao(db.Model):
     encerramento = db.Column(db.String(10))
     endereco_curso = db.Column(db.Text)
     como_conheceu = db.Column(db.String(40))
+    planilha_status = db.Column(db.String(10))   # None, "ok" ou "erro"
 
     criado_em = db.Column(db.DateTime, default=agora)
 
 
+# Colunas adicionadas depois da 1ª versão (create_all não altera tabelas existentes)
+MIGRACOES = [
+    ("fichas", "planilha_id", "VARCHAR(200)"),
+    ("fichas", "gid_dashboard", "VARCHAR(20)"),
+    ("fichas", "gid_leads", "VARCHAR(20)"),
+    ("inscricoes", "planilha_status", "VARCHAR(10)"),
+]
+
 with app.app_context():
     db.create_all()
+    _insp = inspect(db.engine)
+    for _tabela, _coluna, _tipo in MIGRACOES:
+        if _coluna not in {c["name"] for c in _insp.get_columns(_tabela)}:
+            with db.engine.begin() as _conn:
+                _conn.execute(text(f"ALTER TABLE {_tabela} ADD COLUMN {_coluna} {_tipo}"))
+            print(f"[Fichly] coluna {_tabela}.{_coluna} criada", flush=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GOOGLE SHEETS — cada ficha pode mandar as inscrições para uma planilha
+# ══════════════════════════════════════════════════════════════════════════════
+# Configure no Render UMA destas opções com a chave da conta de serviço do Google:
+#   GOOGLE_CREDENTIALS_JSON  = conteúdo do arquivo .json
+#   GOOGLE_CREDENTIALS_FILE  = caminho do arquivo (ex.: /etc/secrets/credentials.json)
+CABECALHO_PLANILHA = [
+    "Data", "Protocolo", "Nome", "Gênero", "CPF", "Nascimento", "Whatsapp", "Email",
+    "CEP", "Bairro", "Local do Curso", "Curso", "Turma", "Dias de Aula", "Horário",
+    "Data de Início", "Encerramento", "Endereço do Curso", "Como Conheceu",
+]
+_sheets_lock = threading.Lock()
+_sheets_cliente = None
+EXECUTOR_PLANILHA = ThreadPoolExecutor(max_workers=4, thread_name_prefix="planilha")
+
+
+def _credenciais_google():
+    bruto = os.environ.get("GOOGLE_CREDENTIALS_JSON", "").strip()
+    if not bruto:
+        caminho = os.environ.get("GOOGLE_CREDENTIALS_FILE", "").strip()
+        if not caminho and os.path.exists("/etc/secrets/credentials.json"):
+            caminho = "/etc/secrets/credentials.json"
+        if caminho and os.path.exists(caminho):
+            with open(caminho, encoding="utf-8") as fh:
+                bruto = fh.read()
+    if not bruto:
+        return None
+    try:
+        return json.loads(bruto)
+    except ValueError:
+        print("[Fichly] GOOGLE_CREDENTIALS_JSON inválido.", flush=True)
+        return None
+
+
+def email_conta_servico():
+    cred = _credenciais_google()
+    return cred.get("client_email") if cred else None
+
+
+def _cliente_sheets():
+    global _sheets_cliente
+    with _sheets_lock:
+        if _sheets_cliente is None:
+            import gspread
+            cred = _credenciais_google()
+            if not cred:
+                raise RuntimeError("Credenciais do Google não configuradas.")
+            _sheets_cliente = gspread.service_account_from_dict(cred)
+        return _sheets_cliente
+
+
+def extrair_id_planilha(valor):
+    """Aceita o link inteiro da planilha ou só o código."""
+    valor = (valor or "").strip()
+    if not valor:
+        return ""
+    m = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]+)", valor)
+    if m:
+        return m.group(1)
+    return valor if re.fullmatch(r"[a-zA-Z0-9_-]{20,}", valor) else None
+
+
+def extrair_gid(valor):
+    """Aceita o link da aba (…#gid=123) ou só o número do gid."""
+    valor = (valor or "").strip()
+    if not valor:
+        return ""
+    m = re.search(r"[#?&]gid=(\d+)", valor)
+    if m:
+        return m.group(1)
+    return valor if valor.isdigit() else None
+
+
+def link_aba(planilha_id, gid):
+    if not planilha_id:
+        return ""
+    base = f"https://docs.google.com/spreadsheets/d/{planilha_id}/edit"
+    return f"{base}?gid={gid}#gid={gid}" if gid else base
+
+
+def aba_leads(planilha_id, gid):
+    sh = _cliente_sheets().open_by_key(planilha_id)
+    if gid:
+        return sh.get_worksheet_by_id(int(gid))
+    return sh.sheet1
+
+
+def testar_planilha(planilha_id, gid=None):
+    """Retorna None se a Fichly consegue escrever na planilha, ou a mensagem de erro."""
+    if not _credenciais_google():
+        return "a integração com Google Sheets ainda não foi configurada no servidor"
+    try:
+        aba_leads(planilha_id, gid).row_values(1)
+        return None
+    except Exception as exc:
+        nome = type(exc).__name__
+        if "PermissionError" in nome or "403" in str(exc):
+            return f"sem permissão — compartilhe a planilha com {email_conta_servico()} como Editor"
+        if "WorksheetNotFound" in nome:
+            return "a aba da Lista de leads não foi encontrada — confira o link/gid da aba"
+        if "SpreadsheetNotFound" in nome or "404" in str(exc):
+            return "planilha não encontrada — confira o link/código"
+        return f"não foi possível acessar a planilha ({nome})"
+
+
+def linha_planilha(i):
+    return [
+        i.criado_em.strftime("%d/%m/%Y %H:%M:%S") if i.criado_em else "", i.protocolo,
+        i.nome, i.genero, i.cpf, i.nascimento, i.telefone, i.email, i.cep, i.bairro,
+        i.local, i.curso, i.turma, i.dias_aula, i.horario, i.data_inicio,
+        i.encerramento, i.endereco_curso, i.como_conheceu or "",
+    ]
+
+
+def _enviar_inscricao_planilha(insc_id):
+    """Roda em segundo plano: manda uma inscrição para a planilha da ficha."""
+    with app.app_context():
+        insc = db.session.get(Inscricao, insc_id)
+        if not insc or not insc.ficha or not insc.ficha.planilha_id:
+            return
+        for tentativa in range(1, 4):
+            try:
+                ws = aba_leads(insc.ficha.planilha_id, insc.ficha.gid_leads)
+                if not ws.row_values(1):
+                    ws.append_row(CABECALHO_PLANILHA, value_input_option="RAW")
+                ws.append_row(linha_planilha(insc), value_input_option="RAW")
+                insc.planilha_status = "ok"
+                break
+            except Exception as exc:
+                print(f"[Planilha] {insc.protocolo} tentativa {tentativa}/3: {exc}", flush=True)
+                if tentativa == 3:
+                    traceback.print_exc()
+                    insc.planilha_status = "erro"
+                else:
+                    time.sleep(2 * tentativa)
+        db.session.commit()
+
+
+def agendar_envio_planilha(insc_id):
+    EXECUTOR_PLANILHA.submit(_enviar_inscricao_planilha, insc_id)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -560,7 +724,7 @@ def form_vazio():
         "beneficios": DEFAULTS["beneficios"],
         "destaque_titulo": DEFAULTS["destaque_titulo"],
         "destaque_texto": DEFAULTS["destaque_texto"],
-        "proximos_passos": DEFAULTS["proximos_passos"],
+        "proximos_passos": DEFAULTS["proximos_passos"], "planilha": "", "aba_dashboard": "", "aba_leads": "",
         "cor_ficha": DEFAULT_COLOR, "idade_minima": "16", "slug": "",
         "restringir_email": False, "inscricoes_abertas": True,
         "locais": [{}], "turmas": [{}],
@@ -574,6 +738,9 @@ def ficha_para_form(ficha):
         "destaque_titulo": ficha.destaque_titulo or "",
         "destaque_texto": ficha.destaque_texto or "",
         "proximos_passos": ficha.proximos_passos or "",
+        "planilha": ficha.planilha_id or "",
+        "aba_dashboard": ficha.gid_dashboard or "",
+        "aba_leads": ficha.gid_leads or "",
         "cor_ficha": ficha.cor or DEFAULT_COLOR,
         "idade_minima": str(ficha.idade_minima if ficha.idade_minima is not None else 16),
         "slug": ficha.slug, "restringir_email": bool(ficha.restringir_email),
@@ -586,7 +753,14 @@ def ler_formulario_editor(req):
     f = req.form
     fd = {k: f.get(k, "").strip() for k in (
         "nome_projeto", "titulo", "subtitulo", "beneficios", "destaque_titulo",
-        "destaque_texto", "proximos_passos", "cor_ficha", "idade_minima")}
+        "destaque_texto", "proximos_passos", "cor_ficha", "idade_minima", "planilha",
+        "aba_dashboard", "aba_leads")}
+    # se a planilha ficou vazia mas um link de aba foi colado, pega o código dele
+    if not fd["planilha"]:
+        for campo in ("aba_leads", "aba_dashboard"):
+            if "/spreadsheets/d/" in fd[campo]:
+                fd["planilha"] = fd[campo]
+                break
     fd["slug"] = f.get("slug", "").strip().lower()
     fd["restringir_email"] = bool(f.get("restringir_email"))
     fd["inscricoes_abertas"] = bool(f.get("inscricoes_abertas"))
@@ -622,6 +796,14 @@ def validar_editor(fd, ficha_atual=None):
 
     if not re.fullmatch(r"#[0-9a-fA-F]{6}", fd.get("cor_ficha", "")):
         erros["cor_ficha"] = "Escolha uma cor válida usando a paleta."
+
+    if extrair_id_planilha(fd.get("planilha")) is None:
+        erros["planilha"] = "Cole o link da planilha do Google (docs.google.com/spreadsheets/d/...) ou só o código dela."
+    for campo, nome in (("aba_dashboard", "Dashboard"), ("aba_leads", "Lista de leads")):
+        if extrair_gid(fd.get(campo)) is None:
+            erros[campo] = f"Cole o link da aba {nome} (com #gid=...) ou só o número do gid."
+        elif fd.get(campo) and not fd.get("planilha"):
+            erros["planilha"] = "Informe o código ou link da planilha."
 
     try:
         idade = int(fd.get("idade_minima") or 0)
@@ -704,6 +886,9 @@ def aplicar_na_ficha(ficha, fd):
     ficha.destaque_titulo = fd["destaque_titulo"]
     ficha.destaque_texto = fd["destaque_texto"]
     ficha.proximos_passos = fd["proximos_passos"]
+    ficha.planilha_id = extrair_id_planilha(fd.get("planilha")) or None
+    ficha.gid_dashboard = (extrair_gid(fd.get("aba_dashboard")) or None) if ficha.planilha_id else None
+    ficha.gid_leads = (extrair_gid(fd.get("aba_leads")) or None) if ficha.planilha_id else None
     ficha.cor = fd["cor_ficha"].lower()
     ficha.idade_minima = int(fd["idade_minima"] or 0)
     ficha.restringir_email = fd["restringir_email"]
@@ -739,10 +924,18 @@ def aplicar_na_ficha(ficha, fd):
     ficha.turmas = turmas
 
 
+def avisar_planilha(ficha):
+    if ficha.planilha_id:
+        problema = testar_planilha(ficha.planilha_id, ficha.gid_leads)
+        if problema:
+            flash(f"Atenção, planilha: {problema}. As inscrições continuam salvas aqui na Fichly.", "warn")
+
+
 def render_editor(fd, ficha=None, erros=None, aviso_logo=False):
     return render_template(
         "editor.html", fd=fd, ficha=ficha, erros=erros or {}, max_mb=MAX_LOGO_MB,
-        aviso_logo=aviso_logo, link_base=url_for("ficha_publica", slug="x", _external=True)[:-1],
+        aviso_logo=aviso_logo, email_servico=email_conta_servico(),
+        link_base=url_for("ficha_publica", slug="x", _external=True)[:-1],
     )
 
 
@@ -856,6 +1049,7 @@ def nova_ficha():
     db.session.add(ficha)
     db.session.commit()
     flash("Ficha criada! Confira abaixo como ela ficou e compartilhe o link.", "success")
+    avisar_planilha(ficha)
     return redirect(url_for("detalhe_ficha", fid=ficha.id))
 
 
@@ -891,6 +1085,7 @@ def editar_ficha(fid):
     ficha.atualizado_em = agora()
     db.session.commit()
     flash("Alterações salvas. A ficha pública já está atualizada.", "success")
+    avisar_planilha(ficha)
     return redirect(url_for("detalhe_ficha", fid=ficha.id))
 
 
@@ -898,10 +1093,17 @@ def editar_ficha(fid):
 @login_required
 def detalhe_ficha(fid):
     ficha = ficha_do_usuario(fid)
+    pendentes = 0
+    if ficha.planilha_id:
+        pendentes = ficha.inscricoes.filter(
+            or_(Inscricao.planilha_status.is_(None), Inscricao.planilha_status == "erro")).count()
     opcoes = montar_opcoes(ficha, incluir_encerradas=True)
     total = ficha.inscricoes.count()
     return render_template("detalhe.html", ficha=ficha, opcoes=opcoes, total=total,
-                           pal=montar_paleta(ficha.cor),
+                           pal=montar_paleta(ficha.cor), pendentes=pendentes,
+                           mensagem=mensagem_pronta(ficha), link_dashboard=link_aba(ficha.planilha_id, ficha.gid_dashboard),
+                           link_leads=link_aba(ficha.planilha_id, ficha.gid_leads),
+                           email_servico=email_conta_servico(),
                            link=url_for("ficha_publica", slug=ficha.slug, _external=True))
 
 
@@ -915,6 +1117,42 @@ def alternar_status(fid):
     return redirect(request.form.get("voltar_para") or url_for("detalhe_ficha", fid=fid))
 
 
+def mensagem_pronta(ficha):
+    link = url_for("ficha_publica", slug=ficha.slug, _external=True)
+    partes = [f"Segue o link da ficha ( {ficha.nome_projeto.upper()} ):", "", f"FICHA: {link}"]
+    if ficha.planilha_id:
+        partes += ["", "📊 Dashboard:", "", link_aba(ficha.planilha_id, ficha.gid_dashboard),
+                   "", "📋 Lista de leads:", "", link_aba(ficha.planilha_id, ficha.gid_leads)]
+    return "\n".join(partes)
+
+
+@app.route("/painel/fichas/<int:fid>/planilha/reenviar", methods=["POST"])
+@login_required
+def reenviar_planilha(fid):
+    ficha = ficha_do_usuario(fid)
+    if not ficha.planilha_id:
+        flash("Essa ficha não tem planilha configurada.", "error")
+        return redirect(url_for("detalhe_ficha", fid=fid))
+    problema = testar_planilha(ficha.planilha_id, ficha.gid_leads)
+    if problema:
+        flash(f"Não foi possível enviar: {problema}.", "error")
+        return redirect(url_for("detalhe_ficha", fid=fid))
+    ids = [i.id for i in ficha.inscricoes.filter(
+        or_(Inscricao.planilha_status.is_(None), Inscricao.planilha_status == "erro"))
+        .order_by(Inscricao.criado_em).all()]
+    for iid in ids:
+        Inscricao.query.filter_by(id=iid).update({"planilha_status": None})
+    db.session.commit()
+    EXECUTOR_PLANILHA.submit(_reenviar_em_ordem, ids)
+    flash(f"Enviando {len(ids)} inscrição(ões) para a planilha. Atualize a página em alguns segundos.", "success")
+    return redirect(url_for("detalhe_ficha", fid=fid))
+
+
+def _reenviar_em_ordem(ids):
+    for iid in ids:
+        _enviar_inscricao_planilha(iid)
+
+
 @app.route("/painel/fichas/<int:fid>/duplicar", methods=["POST"])
 @login_required
 def duplicar_ficha(fid):
@@ -922,7 +1160,7 @@ def duplicar_ficha(fid):
     nova = Ficha(usuario_id=g.user.id)
     for col in ("nome_projeto", "titulo", "subtitulo", "beneficios", "destaque_titulo",
                 "destaque_texto", "proximos_passos", "cor", "idade_minima",
-                "restringir_email", "locais_json", "logo1", "logo1_mime", "logo1_nome",
+                "restringir_email", "planilha_id", "gid_dashboard", "gid_leads", "locais_json", "logo1", "logo1_mime", "logo1_nome",
                 "logo2", "logo2_mime", "logo2_nome"):
         setattr(nova, col, getattr(orig, col))
     nova.nome_projeto = (orig.nome_projeto + " (cópia)")[:120]
@@ -1154,6 +1392,8 @@ def ficha_inscricao(slug):
         )
         db.session.add(insc)
         db.session.commit()
+        if ficha.planilha_id:
+            agendar_envio_planilha(insc.id)
 
         session.pop(chave, None)
         session[f"conf:{slug}"] = {
