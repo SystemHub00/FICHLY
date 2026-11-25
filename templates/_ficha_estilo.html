@@ -1,4 +1,4 @@
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800;900&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Poppins:wght@500;600;700;800&display=swap" rel="stylesheet">
 <style>
     /* Paleta gerada pela Fichly a partir da cor {{ ficha.cor }} — branco continua branco */
     :root {
@@ -58,16 +58,16 @@
     @keyframes pulse-soft { 0%,100% { opacity: 1; } 50% { opacity: 0.6; } }
     .hero-title-accent { color: hsl(var(--primary)); }
     .trust-badges { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 14px; }
-    .trust-badge { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 999px; background: hsl(var(--secondary)); color: hsl(var(--foreground)); font-size: 0.75rem; font-weight: 700; }
-    .hero-title { margin: 16px 0 10px; color: hsl(var(--foreground)); font-weight: 800; letter-spacing: -0.02em; font-size: clamp(1.5rem,3.4vw,2.4rem); line-height: 1.2; }
-    .panel-title { margin: 18px 0 10px; color: hsl(var(--primary)); font-weight: 900; letter-spacing: -0.03em; font-size: clamp(1.7rem,3vw,2.4rem); }
-    .hero-subtitle { margin: 0; color: hsl(var(--muted-foreground)); font-size: 0.95rem; line-height: 1.55; white-space: pre-line; }
+    .trust-badge { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 999px; background: hsl(var(--secondary)); color: hsl(var(--foreground)); font-size: 0.75rem; font-weight: 600; }
+    .hero-title { margin: 16px 0 10px; color: hsl(var(--foreground)); font-family: 'Poppins', 'Inter', Arial, sans-serif; font-weight: 800; letter-spacing: -0.02em; font-size: clamp(1.5rem,3.4vw,2.4rem); line-height: 1.2; }
+    .panel-title { margin: 18px 0 10px; color: hsl(var(--primary)); font-family: 'Poppins', 'Inter', Arial, sans-serif; font-weight: 800; letter-spacing: -0.03em; font-size: clamp(1.7rem,3vw,2.4rem); }
+    .hero-subtitle { margin: 0 auto; max-width: 560px; color: hsl(var(--muted-foreground)); font-size: 1rem; font-weight: 500; line-height: 1.55; white-space: pre-line; }
     .panel-subtitle { margin: 0; color: hsl(var(--muted-foreground)); font-size: 1.05rem; line-height: 1.55; }
     .hero-highlights { display: grid; gap: 10px; margin-top: 16px; }
-    .hero-highlight { padding: 14px 14px; color: hsl(var(--foreground)); font-size: 0.95rem; font-weight: 700; border-radius: var(--radius); border: 2px solid transparent; background: hsl(var(--card)); box-shadow: var(--shadow-soft); }
-    .hero-highlight strong { display: block; color: hsl(var(--primary)); font-size: 1.15rem; margin-bottom: 4px; }
+    .hero-highlight { padding: 16px 18px; color: hsl(var(--muted-foreground)); font-size: 0.93rem; font-weight: 400; line-height: 1.6; border-radius: var(--radius); border: 2px solid transparent; background: hsl(var(--card)); box-shadow: var(--shadow-soft); }
+    .hero-highlight strong { display: block; color: hsl(var(--primary)); font-family: 'Poppins', 'Inter', Arial, sans-serif; font-size: 0.8rem; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 6px; }
     .course-accordion-wrap { margin-top: 22px; text-align: left; }
-    .accordion-heading { margin: 0 0 12px; font-size: 1.05rem; font-weight: 800; color: hsl(var(--foreground)); text-align: center; }
+    .accordion-heading { margin: 4px 0 14px; font-family: 'Poppins', 'Inter', Arial, sans-serif; font-size: 0.85rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: hsl(var(--primary)); text-align: center; }
     .course-accordion { display: grid; gap: 10px; }
     .accordion-item { border-radius: var(--radius); overflow: hidden; }
     .accordion-header { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 14px 16px; border: 2px solid transparent; border-radius: var(--radius); background: hsl(var(--card)); box-shadow: var(--shadow-soft); cursor: pointer; transition: all 0.2s ease; font-family: inherit; }
@@ -75,7 +75,7 @@
     .accordion-item.aberto .accordion-header { border-color: hsl(var(--primary)); box-shadow: var(--shadow-md); }
     .accordion-icon { font-size: 1.5rem; flex-shrink: 0; }
     .accordion-header-text { flex: 1; min-width: 0; }
-    .accordion-curso-nome { display: block; font-size: 1rem; font-weight: 800; color: hsl(var(--foreground)); }
+    .accordion-curso-nome { display: block; font-family: 'Poppins', 'Inter', Arial, sans-serif; font-size: 0.98rem; font-weight: 700; color: hsl(var(--foreground)); }
     .accordion-curso-count { display: block; font-size: 0.78rem; color: hsl(var(--muted-foreground)); }
     .accordion-chevron { flex-shrink: 0; font-size: 1.3rem; font-weight: 900; color: hsl(var(--muted-foreground)); transition: transform 0.2s ease; }
     .accordion-item.aberto .accordion-chevron { transform: rotate(90deg); color: hsl(var(--primary)); }
