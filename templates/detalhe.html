@@ -55,15 +55,13 @@
             <pre id="texto-msg">{{ mensagem }}</pre>
         </div>
         <div class="actions" style="justify-content:flex-start;margin-top:14px;">
-            <button type="button" class="btn small" onclick="copiarTudo(this)">📋 Copiar QR Code + mensagem</button>
+            <button type="button" class="btn small" onclick="compartilhar(this)">📤 Enviar QR + mensagem</button>
+            <button type="button" class="btn small ghost" onclick="copiarTudo(this)">📋 Copiar QR Code + mensagem</button>
             <button type="button" class="btn small ghost" onclick="copiarTexto(this)">Copiar só a mensagem</button>
             <button type="button" class="btn small ghost" onclick="copiarQR(this)">Copiar só o QR Code</button>
         </div>
-        <p class="helper"><strong>No WhatsApp:</strong> clique em “Copiar só o QR Code”, cole na conversa (Ctrl+V) e depois clique em
-            “Copiar só a mensagem” e cole como legenda da imagem. O WhatsApp não aceita imagem e texto colados de uma vez.
-            <br><strong>E-mail, Google Docs e Word:</strong> “Copiar QR Code + mensagem” cola os dois juntos.
-            <br>Também dá para <a href="{{ url_for('qrcode_png', fid=ficha.id, baixar=1) }}">baixar o QR Code</a> e anexar.
-            </p>
+        <p class="helper"><strong>📤 Enviar QR + mensagem</strong>: abre o compartilhar do celular/computador; escolha o WhatsApp e vai a imagem do QR com o texto de legenda, tudo de uma vez.
+            <br><strong>📋 Copiar QR Code + mensagem</strong>: cola os dois juntos no e-mail, Google Docs e Word. No WhatsApp cola o texto (o WhatsApp não aceita colar imagem e texto juntos).</p>
         {% if not tem_link_publico and ficha.projeto_id %}
         <div class="banner warn" style="margin-top:10px;font-size:0.9rem;">Para a mensagem incluir os links do <strong>📊 Dashboard</strong> e da <strong>📋 Lista de leads</strong>,
             ative “Qualquer pessoa com o link pode ver” no Controle de leads do projeto.
@@ -214,23 +212,27 @@ async function copiarTudo(btn){
     const esc = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     const html = '<img src="{{ qr_publico }}" width="220" height="220" alt="QR Code da ficha"><br><br>' + esc(texto).replace(/\n/g,'<br>');
     try {
-        const png = await qrBlob();
-        // imagem de verdade (WhatsApp, Telegram, Paint…) + versão formatada (e-mail, Docs, Word) + texto puro
+        // sem a imagem "solta": assim o WhatsApp cola o texto, e e-mail/Docs/Word colam o QR + texto
         await navigator.clipboard.write([new ClipboardItem({
-            'image/png': png,
             'text/html': new Blob([html], {type: 'text/html'}),
             'text/plain': new Blob([texto], {type: 'text/plain'})
         })]);
         feito(btn, 'Copiado ✓ (QR + mensagem)');
-    } catch(e) {
-        try {   // navegadores que não aceitam imagem + texto juntos
-            await navigator.clipboard.write([new ClipboardItem({
-                'text/html': new Blob([html], {type: 'text/html'}),
-                'text/plain': new Blob([texto], {type: 'text/plain'})
-            })]);
-            feito(btn, 'Copiado ✓ (QR como imagem online)');
-        } catch(e2) { copiarTexto(btn); }
-    }
+    } catch(e) { copiarTexto(btn); }
+}
+async function compartilhar(btn){
+    const texto = textoMsg();
+    try {
+        const png = await qrBlob();
+        const arquivo = new File([png], 'qrcode-{{ ficha.slug }}.png', {type: 'image/png'});
+        if (navigator.canShare && navigator.canShare({files: [arquivo], text: texto})) {
+            await navigator.share({files: [arquivo], text: texto});
+            return feito(btn, 'Enviado ✓');
+        }
+    } catch (e) { if (e && e.name === 'AbortError') return; }
+    // navegador sem suporte: copia o QR e avisa como fazer
+    try { await navigator.clipboard.write([new ClipboardItem({'image/png': qrBlob()})]); } catch (e) {}
+    alert('Este navegador não envia imagem + texto juntos.\n\nO QR Code foi copiado: cole no WhatsApp (Ctrl+V) e depois use “Copiar só a mensagem” para colar a legenda.');
 }
 function copiarLink(btn){
     const el = document.getElementById('link-ficha');
