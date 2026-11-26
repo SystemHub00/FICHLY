@@ -1,0 +1,2353 @@
+"""
+Fichly — plataforma para criar fichas de inscrição.
+
+A pessoa preenche o formulário (dados do projeto, locais e turmas) e a Fichly
+gera sozinha a ficha pública de inscrição, sempre no mesmo modelo, mudando só
+as informações e a paleta de cores. As fichas podem ser editadas depois.
+
+Deploy no Render:  gunicorn app:app   (ou  python app.py)
+"""
+import colorsys
+import csv
+import io
+import json
+import os
+import re
+import secrets
+import threading
+import time
+import traceback
+import unicodedata
+import uuid
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from functools import wraps
+from urllib.parse import quote
+
+from flask import (Flask, Response, abort, flash, g, redirect, render_template,
+                   request, session, stream_with_context, url_for)
+from flask_sqlalchemy import SQLAlchemy
+from markupsafe import Markup, escape
+from sqlalchemy import Integer, String, and_, case, cast, func, inspect, literal, or_, select, text, union_all
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CONFIGURAÇÃO
+# ══════════════════════════════════════════════════════════════════════════════
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo(os.environ.get("FICHLY_TZ", "America/Sao_Paulo"))
+except Exception:  # pragma: no cover
+    TZ = timezone(timedelta(hours=-3))
+
+
+def agora():
+    """Data/hora local (sem fuso, para gravar no banco)."""
+    return datetime.now(TZ).replace(tzinfo=None)
+
+
+def _database_url():
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if not url:
+        pasta = os.path.dirname(os.path.abspath(__file__))
+        return "sqlite:///" + os.path.join(pasta, "fichly.db")
+    # Render/Heroku entregam "postgres://" ou "postgresql://". Fixamos o driver psycopg (v3),
+    # que é o mesmo em qualquer versão do SQLAlchemy.
+    for prefixo in ("postgres://", "postgresql://"):
+        if url.startswith(prefixo):
+            url = "postgresql+psycopg://" + url[len(prefixo):]
+            break
+    return url
+
+
+app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+_secret = os.environ.get("FLASK_SECRET_KEY") or os.environ.get("SECRET_KEY")
+if not _secret:
+    print("[Fichly] AVISO: defina FLASK_SECRET_KEY no Render. Usando chave de desenvolvimento.", flush=True)
+    _secret = "fichly-chave-de-desenvolvimento-troque-no-render"
+
+app.config.update(
+    SECRET_KEY=_secret,
+    SQLALCHEMY_DATABASE_URI=_database_url(),
+    SQLALCHEMY_ENGINE_OPTIONS={"pool_pre_ping": True},
+    MAX_CONTENT_LENGTH=8 * 1024 * 1024,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),
+    PERMANENT_SESSION_LIFETIME=timedelta(days=14),
+)
+
+db = SQLAlchemy(app)
+
+DEFAULT_COLOR = "#8a0000"      # vermelho do modelo original
+MAX_LOGO_MB = 2
+LOGO_TIPOS = {
+    "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+    "gif": "image/gif", "webp": "image/webp", "svg": "image/svg+xml",
+}
+
+DEFAULTS = {
+    "beneficios": "- 100% Gratuito\n- Certificado de conclusão\n- Material didático incluso",
+    "destaque_titulo": "QUALIFICAÇÃO PROFISSIONAL",
+    "destaque_texto": ("Amplie suas oportunidades e fortaleça sua entrada no mercado "
+                       "de trabalho com capacitação gratuita."),
+    "proximos_passos": ("Aguarde nosso contato via WhatsApp\n"
+                        "Prepare RG, CPF e comprovante de residência\n"
+                        "Compareça no primeiro dia de aula no local indicado\n"
+                        "Não se esqueça de levar documento com foto!"),
+}
+
+COMO_CONHECEU_OPCOES = ["Facebook", "Instagram", "Whatsapp", "Outros"]
+GENEROS = ["Feminino", "Masculino", "Outro", "Prefiro não dizer"]
+
+ALLOWED_EMAIL_PATTERN = re.compile(
+    r"^[a-zA-Z0-9_.+-]+@((gmail|hotmail|outlook|yahoo)\.(com|com\.br))$", re.IGNORECASE)
+GENERIC_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[a-zA-Z]{2,}$")
+NAME_PATTERN = re.compile(r"[A-Za-zÀ-ÿ '´`^~.-]+")
+SLUG_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,58}[a-z0-9])$")
+VALID_DDDS = {
+    "11", "12", "13", "14", "15", "16", "17", "18", "19",
+    "21", "22", "24", "27", "28",
+    "31", "32", "33", "34", "35", "37", "38",
+    "41", "42", "43", "44", "45", "46", "47", "48", "49",
+    "51", "53", "54", "55",
+    "61", "62", "63", "64", "65", "66", "67", "68", "69",
+    "71", "73", "74", "75", "77", "79",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89",
+    "91", "92", "93", "94", "95", "96", "97", "98", "99",
+}
+
+COURSE_EMOJIS = [
+    ("inteligência", "🤖"), ("inteligencia", "🤖"), ("social media", "📷"),
+    ("marketing", "📱"), ("dança", "💃"), ("danca", "💃"), ("sobrancelha", "💌"),
+    ("cílio", "✨"), ("cilio", "✨"), ("unha", "💅"), ("manicure", "💅"),
+    ("pedicure", "💅"), ("recepcion", "💼"), ("tranc", "✏️"),
+    ("administrativo", "📄"), ("costura", "🧵"), ("logística", "🚚"),
+    ("logistica", "🚚"), ("lazer", "⚽"), ("recrea", "⚽"), ("informática", "💻"),
+    ("informatica", "💻"), ("cozinha", "🍳"), ("culinária", "🍳"), ("barbeir", "💈"),
+    ("corte", "✂️"), ("eletric", "⚡"), ("idoso", "👵"), ("portaria", "🔑"),
+    ("porteiro", "🔑"),
+]
+BADGE_EMOJIS = ["✨", "🏆", "🎓", "📚"]
+
+
+def emoji_do_curso(nome):
+    baixo = (nome or "").lower()
+    for chave, emoji in COURSE_EMOJIS:
+        if chave in baixo:
+            return emoji
+    return "🎓"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MODELOS
+# ══════════════════════════════════════════════════════════════════════════════
+class Usuario(db.Model):
+    __tablename__ = "usuarios"
+    id = db.Column(db.Integer, primary_key=True)
+    nome = db.Column(db.String(120), nullable=False)
+    email = db.Column(db.String(160), unique=True, index=True, nullable=False)
+    senha_hash = db.Column(db.String(255), nullable=False)
+    criado_em = db.Column(db.DateTime, default=agora)
+    fichas = db.relationship("Ficha", backref="usuario", lazy="dynamic",
+                             cascade="all, delete-orphan")
+
+
+class Projeto(db.Model):
+    """Projetos (EDUTHREE, FORTALEZA, MOVIMENTA...). Compartilhados por toda a equipe.
+    Podem ser adicionados, nunca excluídos."""
+    __tablename__ = "projetos"
+    id = db.Column(db.Integer, primary_key=True)
+    nome = db.Column(db.String(80), unique=True, nullable=False)
+    criado_em = db.Column(db.DateTime, default=agora)
+    criado_por = db.Column(db.String(120))
+    token_solicitacao = db.Column(db.String(40), unique=True)   # link p/ pessoas de fora pedirem ficha
+    token_criado_por = db.Column(db.Integer)                     # usuário que gerou o link
+    meta_matriculas = db.Column(db.Integer)                      # meta (aba Conferências)
+    vagas_cursos_json = db.Column(db.Text)                       # {"CURSO": vagas} — sobrepõe a soma das turmas
+
+    @property
+    def vagas_cursos(self):
+        try:
+            return json.loads(self.vagas_cursos_json or "{}")
+        except ValueError:
+            return {}
+
+
+class Compartilhamento(db.Model):
+    """Link que dá acesso ao Controle de leads de UM projeto, para quem não tem login."""
+    __tablename__ = "compartilhamentos"
+    id = db.Column(db.Integer, primary_key=True)
+    projeto_id = db.Column(db.Integer, db.ForeignKey("projetos.id"), index=True, nullable=False)
+    token = db.Column(db.String(40), unique=True, index=True, nullable=False)
+    nome = db.Column(db.String(120), nullable=False)          # para quem é o link
+    permissao = db.Column(db.String(10), default="ver")       # "ver" ou "editar"
+    ativo = db.Column(db.Boolean, default=True)
+    criado_por = db.Column(db.String(120))
+    criado_em = db.Column(db.DateTime, default=agora)
+    ultimo_acesso = db.Column(db.DateTime)
+    projeto = db.relationship("Projeto", backref=db.backref("compartilhamentos", lazy="dynamic"))
+
+
+class Ficha(db.Model):
+    __tablename__ = "fichas"
+    id = db.Column(db.Integer, primary_key=True)
+    usuario_id = db.Column(db.Integer, db.ForeignKey("usuarios.id"), index=True, nullable=False)
+    projeto_id = db.Column(db.Integer, db.ForeignKey("projetos.id"), index=True)
+    projeto = db.relationship("Projeto", backref=db.backref("fichas", lazy="dynamic"))
+    status_aprovacao = db.Column(db.String(20))   # None/"aprovada" = publicada; "pendente" = aguardando revisão
+    solicitante_nome = db.Column(db.String(120))
+    solicitante_contato = db.Column(db.String(160))
+
+    @property
+    def pendente(self):
+        return self.status_aprovacao == "pendente"
+    slug = db.Column(db.String(80), unique=True, index=True, nullable=False)
+
+    nome_projeto = db.Column(db.String(120), nullable=False)
+    titulo = db.Column(db.String(200), nullable=False)
+    subtitulo = db.Column(db.Text, default="")
+    beneficios = db.Column(db.Text, default="")
+    destaque_titulo = db.Column(db.String(120), default="")
+    destaque_texto = db.Column(db.Text, default="")
+    proximos_passos = db.Column(db.Text, default="")
+    cor = db.Column(db.String(7), default=DEFAULT_COLOR)
+
+    idade_minima = db.Column(db.Integer, default=16)
+    restringir_email = db.Column(db.Boolean, default=False)
+    inscricoes_abertas = db.Column(db.Boolean, default=True)
+    planilha_id = db.Column(db.String(200))
+    gid_dashboard = db.Column(db.String(20))
+    gid_leads = db.Column(db.String(20))
+
+    locais_json = db.Column(db.Text, default="[]")
+    turmas_json = db.Column(db.Text, default="[]")
+
+    logo1 = db.Column(db.LargeBinary)
+    logo1_mime = db.Column(db.String(60))
+    logo1_nome = db.Column(db.String(160))
+    logo2 = db.Column(db.LargeBinary)
+    logo2_mime = db.Column(db.String(60))
+    logo2_nome = db.Column(db.String(160))
+
+    criado_em = db.Column(db.DateTime, default=agora)
+    atualizado_em = db.Column(db.DateTime, default=agora, onupdate=agora)
+
+    inscricoes = db.relationship("Inscricao", backref="ficha", lazy="dynamic",
+                                 cascade="all, delete-orphan")
+
+    @property
+    def locais(self):
+        try:
+            return json.loads(self.locais_json or "[]")
+        except ValueError:
+            return []
+
+    @locais.setter
+    def locais(self, valor):
+        self.locais_json = json.dumps(valor, ensure_ascii=False)
+
+    @property
+    def turmas(self):
+        try:
+            return json.loads(self.turmas_json or "[]")
+        except ValueError:
+            return []
+
+    @turmas.setter
+    def turmas(self, valor):
+        self.turmas_json = json.dumps(valor, ensure_ascii=False)
+
+    @property
+    def titulo_limpo(self):
+        return (self.titulo or "").replace("*", "")
+
+
+class Inscricao(db.Model):
+    __tablename__ = "inscricoes"
+    id = db.Column(db.Integer, primary_key=True)
+    ficha_id = db.Column(db.Integer, db.ForeignKey("fichas.id"), index=True, nullable=False)
+    turma_uid = db.Column(db.String(32), index=True)
+    protocolo = db.Column(db.String(40), unique=True, nullable=False)
+
+    nome = db.Column(db.String(120))
+    genero = db.Column(db.String(40))
+    cpf = db.Column(db.String(11), index=True)
+    nascimento = db.Column(db.String(10))
+    telefone = db.Column(db.String(11))
+    email = db.Column(db.String(160))
+    cep = db.Column(db.String(9))
+    bairro = db.Column(db.String(80))
+
+    curso = db.Column(db.String(200))
+    local = db.Column(db.String(300))
+    turma = db.Column(db.String(300))
+    dias_aula = db.Column(db.String(120))
+    horario = db.Column(db.String(80))
+    data_inicio = db.Column(db.String(10))
+    encerramento = db.Column(db.String(10))
+    endereco_curso = db.Column(db.Text)
+    como_conheceu = db.Column(db.String(255))
+    planilha_status = db.Column(db.String(10))   # None, "ok" ou "erro"
+    status = db.Column(db.String(20), default="novo")
+    observacao = db.Column(db.Text)
+    status_em = db.Column(db.DateTime)
+    # Controle igual à aba 👤MATRÍCULAS da planilha
+    obs = db.Column(db.String(60))                 # lista: ERRO! - CPF, SEM VAGA, TESTE...
+    em_turma = db.Column(db.Boolean, default=False)
+    mtr = db.Column(db.Boolean, default=False)     # matriculado
+    turma_alocada = db.Column(db.String(60))       # ex.: 26/ODMV 07, bolsa
+    # Aba 📲PORTAL (AVA)
+    ava_login = db.Column(db.String(120))
+    ava_senha = db.Column(db.String(120))
+    ava_contato = db.Column(db.Boolean, default=False)   # 1º contato
+    ava_pit7 = db.Column(db.Boolean, default=False)
+    ava_pitv = db.Column(db.Boolean, default=False)
+    ava_em = db.Column(db.DateTime)                      # quando o acesso foi gerado
+
+    criado_em = db.Column(db.DateTime, default=agora)
+
+
+# Colunas adicionadas depois da 1ª versão (create_all não altera tabelas existentes)
+PROJETOS_INICIAIS = ["EDUTHREE", "FORTALEZA", "MOVIMENTA"]
+STATUS_LEAD = [("novo", "Novo"), ("contatado", "Contatado"), ("confirmado", "Confirmado"),
+               ("matriculado", "Matriculado"), ("desistente", "Desistente")]
+STATUS_NOMES = dict(STATUS_LEAD)
+
+MIGRACOES = [
+    ("fichas", "planilha_id", "VARCHAR(200)"),
+    ("fichas", "gid_dashboard", "VARCHAR(20)"),
+    ("fichas", "gid_leads", "VARCHAR(20)"),
+    ("fichas", "projeto_id", "INTEGER"),
+    ("inscricoes", "status", "VARCHAR(20)"),
+    ("fichas", "status_aprovacao", "VARCHAR(20)"),
+    ("fichas", "solicitante_nome", "VARCHAR(120)"),
+    ("fichas", "solicitante_contato", "VARCHAR(160)"),
+    ("projetos", "token_solicitacao", "VARCHAR(40)"),
+    ("projetos", "token_criado_por", "INTEGER"),
+    ("inscricoes", "observacao", "TEXT"),
+    ("inscricoes", "status_em", "TIMESTAMP"),
+    ("inscricoes", "planilha_status", "VARCHAR(10)"),
+    ("inscricoes", "obs", "VARCHAR(60)"),
+    ("inscricoes", "em_turma", "BOOLEAN DEFAULT FALSE"),
+    ("inscricoes", "mtr", "BOOLEAN DEFAULT FALSE"),
+    ("inscricoes", "turma_alocada", "VARCHAR(60)"),
+    ("inscricoes", "ava_login", "VARCHAR(120)"),
+    ("inscricoes", "ava_senha", "VARCHAR(120)"),
+    ("inscricoes", "ava_contato", "BOOLEAN DEFAULT FALSE"),
+    ("inscricoes", "ava_pit7", "BOOLEAN DEFAULT FALSE"),
+    ("inscricoes", "ava_pitv", "BOOLEAN DEFAULT FALSE"),
+    ("inscricoes", "ava_em", "TIMESTAMP"),
+    ("projetos", "meta_matriculas", "INTEGER"),
+    ("projetos", "vagas_cursos_json", "TEXT"),
+]
+
+# Lista suspensa da coluna OBS (igual à planilha)
+OBS_OPCOES = [
+    "ERRO! - CPF", "ERRO! - CEP", "ERRO! - CPF e CEP", "ERRO! - TELEFONE", "ERRO! - REPETIDO",
+    "ERRO! IDADE -18", "ERRO! INCOMPLETO", "ERRO! FORA DO RAIO", "-18 - APP", "APP",
+    "APP - TELEFONE", "TESTE", "SEM VAGA", "NÃO ESCOLHEU O CURSO", "OPÇÃO CURSO", "EM TURMA",
+    "AGUARDANDO TURMA", "ERRO - Inscrição", "Cancelado", "ERRO! RESPONSÁVEL",
+    "NÃO TA ESTUDANDO", "ERRO! - CPF DO RESPONSÁVEL", "ERRO! - TELEFONE TITULAR",
+    "ERRO! DATA DE NASC - RESPONSÁVEL", "ERRO! - SEM TURMA", "TROCA DE CURSO",
+]
+
+# Índices para o Controle de leads ficar rápido com 100 mil+ inscrições
+INDICES = [
+    ("ix_insc_ficha_criado", "inscricoes", "ficha_id, criado_em"),
+    ("ix_insc_ficha_turma_cpf", "inscricoes", "ficha_id, turma_uid, cpf"),
+    ("ix_insc_cpf", "inscricoes", "cpf"),
+    ("ix_insc_telefone", "inscricoes", "telefone"),
+    ("ix_insc_status", "inscricoes", "status"),
+    ("ix_insc_curso", "inscricoes", "curso"),
+    ("ix_insc_criado", "inscricoes", "criado_em"),
+    ("ix_fichas_projeto", "fichas", "projeto_id"),
+    ("ix_insc_cpf_curso", "inscricoes", "cpf, curso"),
+    ("ix_insc_obs", "inscricoes", "obs"),
+    ("ix_insc_turma_alocada", "inscricoes", "turma_alocada"),
+]
+
+
+def _executar_sem_falhar(sql, aviso=None):
+    """Roda um comando de estrutura; se outro processo já fez, ignora o erro."""
+    try:
+        with db.engine.begin() as conn:
+            conn.execute(text(sql))
+        if aviso:
+            print(f"[Fichly] {aviso}", flush=True)
+    except Exception as exc:  # outro worker criou ao mesmo tempo
+        print(f"[Fichly] ignorado ({type(exc).__name__}): {sql[:60]}", flush=True)
+
+
+with app.app_context():
+    try:
+        db.create_all()
+    except Exception as exc:
+        print(f"[Fichly] create_all concorrente ignorado: {type(exc).__name__}", flush=True)
+    _insp = inspect(db.engine)
+    for _tabela, _coluna, _tipo in MIGRACOES:
+        if _coluna not in {c["name"] for c in _insp.get_columns(_tabela)}:
+            _executar_sem_falhar(f"ALTER TABLE {_tabela} ADD COLUMN {_coluna} {_tipo}",
+                                 f"coluna {_tabela}.{_coluna} criada")
+    if db.engine.dialect.name == "postgresql":   # aumenta colunas que ficaram curtas
+        _cols = {c["name"]: c for c in inspect(db.engine).get_columns("inscricoes")}
+        if getattr(_cols.get("como_conheceu", {}).get("type"), "length", 255) < 255:
+            _executar_sem_falhar("ALTER TABLE inscricoes ALTER COLUMN como_conheceu TYPE VARCHAR(255)",
+                                 "coluna inscricoes.como_conheceu aumentada para 255")
+    _executar_sem_falhar("UPDATE inscricoes SET mtr = TRUE WHERE status = 'matriculado' AND (mtr IS NULL OR mtr = FALSE)")
+    _executar_sem_falhar("UPDATE inscricoes SET em_turma = FALSE WHERE em_turma IS NULL")
+    _executar_sem_falhar("UPDATE inscricoes SET mtr = FALSE WHERE mtr IS NULL")
+    for _nome_ix, _tabela, _colunas in INDICES:
+        _executar_sem_falhar(f"CREATE INDEX IF NOT EXISTS {_nome_ix} ON {_tabela} ({_colunas})")
+    for _nome in PROJETOS_INICIAIS:
+        try:
+            if not Projeto.query.filter_by(nome=_nome).first():
+                db.session.add(Projeto(nome=_nome, criado_por="Fichly"))
+                db.session.commit()
+        except Exception:
+            db.session.rollback()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GOOGLE SHEETS — cada ficha pode mandar as inscrições para uma planilha
+# ══════════════════════════════════════════════════════════════════════════════
+# Configure no Render UMA destas opções com a chave da conta de serviço do Google:
+#   GOOGLE_CREDENTIALS_JSON  = conteúdo do arquivo .json
+#   GOOGLE_CREDENTIALS_FILE  = caminho do arquivo (ex.: /etc/secrets/credentials.json)
+CABECALHO_PLANILHA = [
+    "Data", "Protocolo", "Nome", "Gênero", "CPF", "Nascimento", "Whatsapp", "Email",
+    "CEP", "Bairro", "Local do Curso", "Curso", "Turma", "Dias de Aula", "Horário",
+    "Data de Início", "Encerramento", "Endereço do Curso", "Como Conheceu",
+]
+_sheets_lock = threading.Lock()
+_sheets_cliente = None
+EXECUTOR_PLANILHA = ThreadPoolExecutor(max_workers=4, thread_name_prefix="planilha")
+
+
+def _credenciais_google():
+    bruto = os.environ.get("GOOGLE_CREDENTIALS_JSON", "").strip()
+    if not bruto:
+        caminho = os.environ.get("GOOGLE_CREDENTIALS_FILE", "").strip()
+        if not caminho and os.path.exists("/etc/secrets/credentials.json"):
+            caminho = "/etc/secrets/credentials.json"
+        if caminho and os.path.exists(caminho):
+            with open(caminho, encoding="utf-8") as fh:
+                bruto = fh.read()
+    if not bruto:
+        return None
+    try:
+        return json.loads(bruto)
+    except ValueError:
+        print("[Fichly] GOOGLE_CREDENTIALS_JSON inválido.", flush=True)
+        return None
+
+
+def email_conta_servico():
+    cred = _credenciais_google()
+    return cred.get("client_email") if cred else None
+
+
+def _cliente_sheets():
+    global _sheets_cliente
+    with _sheets_lock:
+        if _sheets_cliente is None:
+            import gspread
+            cred = _credenciais_google()
+            if not cred:
+                raise RuntimeError("Credenciais do Google não configuradas.")
+            _sheets_cliente = gspread.service_account_from_dict(cred)
+        return _sheets_cliente
+
+
+def extrair_id_planilha(valor):
+    """Aceita o link inteiro da planilha ou só o código."""
+    valor = (valor or "").strip()
+    if not valor:
+        return ""
+    m = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]+)", valor)
+    if m:
+        return m.group(1)
+    return valor if re.fullmatch(r"[a-zA-Z0-9_-]{20,}", valor) else None
+
+
+def extrair_gid(valor):
+    """Aceita o link da aba (…#gid=123) ou só o número do gid."""
+    valor = (valor or "").strip()
+    if not valor:
+        return ""
+    m = re.search(r"[#?&]gid=(\d+)", valor)
+    if m:
+        return m.group(1)
+    return valor if valor.isdigit() else None
+
+
+def link_aba(planilha_id, gid):
+    if not planilha_id:
+        return ""
+    base = f"https://docs.google.com/spreadsheets/d/{planilha_id}/edit"
+    return f"{base}?gid={gid}#gid={gid}" if gid else base
+
+
+def aba_leads(planilha_id, gid):
+    sh = _cliente_sheets().open_by_key(planilha_id)
+    if gid:
+        return sh.get_worksheet_by_id(int(gid))
+    return sh.sheet1
+
+
+def testar_planilha(planilha_id, gid=None):
+    """Retorna None se a Fichly consegue escrever na planilha, ou a mensagem de erro."""
+    if not _credenciais_google():
+        return "a integração com Google Sheets ainda não foi configurada no servidor"
+    try:
+        aba_leads(planilha_id, gid).row_values(1)
+        return None
+    except Exception as exc:
+        nome = type(exc).__name__
+        if "PermissionError" in nome or "403" in str(exc):
+            return f"sem permissão — compartilhe a planilha com {email_conta_servico()} como Editor"
+        if "WorksheetNotFound" in nome:
+            return "a aba da Lista de leads não foi encontrada — confira o link/gid da aba"
+        if "SpreadsheetNotFound" in nome or "404" in str(exc):
+            return "planilha não encontrada — confira o link/código"
+        return f"não foi possível acessar a planilha ({nome})"
+
+
+def linha_planilha(i):
+    return [
+        i.criado_em.strftime("%d/%m/%Y %H:%M:%S") if i.criado_em else "", i.protocolo,
+        i.nome, i.genero, i.cpf, i.nascimento, i.telefone, i.email, i.cep, i.bairro,
+        i.local, i.curso, i.turma, i.dias_aula, i.horario, i.data_inicio,
+        i.encerramento, i.endereco_curso, i.como_conheceu or "",
+    ]
+
+
+def _enviar_inscricao_planilha(insc_id):
+    """Roda em segundo plano: manda uma inscrição para a planilha da ficha."""
+    with app.app_context():
+        insc = db.session.get(Inscricao, insc_id)
+        if not insc or not insc.ficha or not insc.ficha.planilha_id:
+            return
+        for tentativa in range(1, 4):
+            try:
+                ws = aba_leads(insc.ficha.planilha_id, insc.ficha.gid_leads)
+                if not ws.row_values(1):
+                    ws.append_row(CABECALHO_PLANILHA, value_input_option="RAW")
+                ws.append_row(linha_planilha(insc), value_input_option="RAW")
+                insc.planilha_status = "ok"
+                break
+            except Exception as exc:
+                print(f"[Planilha] {insc.protocolo} tentativa {tentativa}/3: {exc}", flush=True)
+                if tentativa == 3:
+                    traceback.print_exc()
+                    insc.planilha_status = "erro"
+                else:
+                    time.sleep(2 * tentativa)
+        db.session.commit()
+
+
+def agendar_envio_planilha(insc_id):
+    EXECUTOR_PLANILHA.submit(_enviar_inscricao_planilha, insc_id)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# UTILITÁRIOS
+# ══════════════════════════════════════════════════════════════════════════════
+def csrf_token():
+    if "_csrf" not in session:
+        session["_csrf"] = secrets.token_urlsafe(32)
+    return session["_csrf"]
+
+
+app.jinja_env.globals["csrf_token"] = csrf_token
+app.jinja_env.finalize = lambda v: "" if v is None else v   # nunca mostrar "None" nas telas
+
+
+CORES_GRAFICO = ["#7a5c00", "#b8860b", "#d4a514", "#e9c349", "#f3db8a", "#5a4300", "#9c7a1e", "#c9a95c", "#ead9a6"]
+COR_OUTROS = "#c8c4bb"
+
+
+def rosca(itens, raio=80, espessura=34):
+    """Fatias de um gráfico de rosca (SVG) para a lista [(nome, valor, %)]."""
+    import math
+    tot = sum(v for _, v, _p in itens) or 1
+    fatias, ang = [], -math.pi / 2
+    r_in = raio - espessura
+    for idx, (nome, v, pct) in enumerate(itens):
+        cor = COR_OUTROS if nome in ("Outros", "Sem turma", "Não informado") else CORES_GRAFICO[idx % len(CORES_GRAFICO)]
+        frac = v / tot
+        if frac >= 0.9999:   # círculo inteiro
+            d = (f"M 0 {-raio} A {raio} {raio} 0 1 1 0 {raio} A {raio} {raio} 0 1 1 0 {-raio} Z "
+                 f"M 0 {-r_in} A {r_in} {r_in} 0 1 0 0 {r_in} A {r_in} {r_in} 0 1 0 0 {-r_in} Z")
+        else:
+            a2 = ang + frac * 2 * math.pi
+            grande = 1 if frac > 0.5 else 0
+            p = lambda r_, a_: f"{r_ * math.cos(a_):.2f} {r_ * math.sin(a_):.2f}"
+            d = (f"M {p(raio, ang)} A {raio} {raio} 0 {grande} 1 {p(raio, a2)} "
+                 f"L {p(r_in, a2)} A {r_in} {r_in} 0 {grande} 0 {p(r_in, ang)} Z")
+            ang = a2
+        fatias.append({"d": d, "cor": cor, "nome": nome, "v": v, "pct": pct})
+    return fatias
+
+
+app.jinja_env.globals["rosca"] = rosca
+app.jinja_env.filters["milhar"] = lambda n: f"{int(n or 0):,}".replace(",", ".")
+
+
+@app.before_request
+def carregar_usuario_e_csrf():
+    g.user = None
+    uid = session.get("uid")
+    if uid:
+        g.user = db.session.get(Usuario, uid)
+        if g.user is None:
+            session.pop("uid", None)
+    if request.method == "POST":
+        enviado = request.form.get("csrf_token", "")
+        esperado = session.get("_csrf", "")
+        if not enviado or not esperado or not secrets.compare_digest(enviado, esperado):
+            abort(400)
+
+
+def login_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if not g.user:
+            flash("Entre na sua conta para continuar.", "error")
+            return redirect(url_for("entrar", next=request.path))
+        return f(*args, **kwargs)
+    return wrapper
+
+
+def ficha_do_usuario(fid):
+    ficha = db.session.get(Ficha, fid)
+    if not ficha:
+        abort(404)
+    return ficha
+
+
+def slugify(texto):
+    t = unicodedata.normalize("NFKD", texto or "").encode("ascii", "ignore").decode()
+    t = re.sub(r"[^a-zA-Z0-9]+", "-", t).strip("-").lower()[:40].strip("-")
+    return t if len(t) >= 3 else (t + "-ficha").strip("-")
+
+
+def gerar_slug(nome):
+    base = slugify(nome)
+    slug = base
+    while Ficha.query.filter_by(slug=slug).first():
+        slug = f"{base}-{secrets.token_hex(2)}"
+    return slug
+
+
+def parse_iso(valor):
+    try:
+        return datetime.strptime((valor or "").strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def fmt_data(valor):
+    d = parse_iso(valor)
+    return d.strftime("%d/%m/%Y") if d else (valor or "")
+
+
+def linhas(texto):
+    """Quebra um texto em linhas limpas, sem hífen/bolinha no começo."""
+    out = []
+    for linha in (texto or "").splitlines():
+        linha = re.sub(r"^\s*[-•*]\s*", "", linha).strip()
+        if linha:
+            out.append(linha)
+    return out
+
+
+def destaque(texto):
+    """*palavra* vira <span class="hero-title-accent">palavra</span>."""
+    seguro = str(escape(texto or ""))
+    return Markup(re.sub(r"\*(.+?)\*", r'<span class="hero-title-accent">\1</span>', seguro))
+
+
+def fmt_cpf(cpf):
+    c = re.sub(r"\D", "", cpf or "")
+    return f"{c[:3]}.{c[3:6]}.{c[6:9]}-{c[9:]}" if len(c) == 11 else (cpf or "")
+
+
+def fmt_tel(tel):
+    t = re.sub(r"\D", "", tel or "")
+    if len(t) == 11:
+        return f"({t[:2]}) {t[2:7]}-{t[7:]}"
+    if len(t) == 10:
+        return f"({t[:2]}) {t[2:6]}-{t[6:]}"
+    return tel or ""
+
+
+app.jinja_env.filters["destaque"] = destaque
+app.jinja_env.filters["fmt_data"] = fmt_data
+app.jinja_env.filters["fmt_cpf"] = fmt_cpf
+app.jinja_env.filters["fmt_tel"] = fmt_tel
+app.jinja_env.filters["dt"] = lambda d: d.strftime("%d/%m/%Y %H:%M") if d else ""
+
+
+# ── Paleta de cores ──────────────────────────────────────────────────────────
+def _lum(r, g_, b):
+    def canal(c):
+        c /= 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    return 0.2126 * canal(r) + 0.7152 * canal(g_) + 0.0722 * canal(b)
+
+
+def _contraste_com_branco(r, g_, b):
+    return 1.05 / (_lum(r, g_, b) + 0.05)
+
+
+def montar_paleta(cor):
+    """Gera a paleta da ficha a partir de uma cor. Branco continua branco;
+    só os tons da cor principal mudam. Cores muito claras são escurecidas
+    para que títulos e botões continuem legíveis."""
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", cor or ""):
+        cor = DEFAULT_COLOR
+    r, g_, b = (int(cor[i:i + 2], 16) for i in (1, 3, 5))
+    h, l, s = colorsys.rgb_to_hls(r / 255, g_ / 255, b / 255)
+    ajustada = False
+    while _contraste_com_branco(r, g_, b) < 4.0 and l > 0.05:
+        l -= 0.02
+        r, g_, b = (round(x * 255) for x in colorsys.hls_to_rgb(h, l, s))
+        ajustada = True
+    H, S, L = round(h * 360), round(s * 100), round(l * 100)
+    sat_leve = round(min(10, S * 0.1))
+    return {
+        "hex": "#%02x%02x%02x" % (r, g_, b),
+        "rgb": f"{r},{g_},{b}",
+        "primary": f"{H} {S}% {L}%",
+        "primary_light": f"{H} {round(S * 0.8)}% {min(L + 13, 70)}%",
+        "hero_mid": f"{H} {round(S * 0.7)}% {min(L + 8, 70)}%",
+        "accent": f"{H} {round(min(60, S * 0.6))}% 95%",
+        "secondary": f"{H} {sat_leve}% 95%",
+        "border": f"{H} {sat_leve}% 88%",
+        "fg": "0 0% 100%",
+        "ajustada": ajustada,
+    }
+
+
+# ── Turmas / opções ──────────────────────────────────────────────────────────
+def nome_local_turma(t):
+    nome = (t.get("local_nome") or "").strip()
+    regiao = (t.get("local_regiao") or "").strip()
+    base = f"{regiao} - {nome}" if regiao and nome else (nome or regiao)
+    sala = (t.get("sala") or "").strip()
+    if sala:
+        base = f"{base} ({sala})"
+    return base.upper()
+
+
+def contar_inscritos(ficha):
+    rows = (db.session.query(Inscricao.turma_uid, func.count(Inscricao.id))
+            .filter(Inscricao.ficha_id == ficha.id)
+            .group_by(Inscricao.turma_uid).all())
+    return {uid: n for uid, n in rows}
+
+
+def montar_opcoes(ficha, incluir_encerradas=False):
+    contagem = contar_inscritos(ficha)
+    hoje = datetime.now(TZ).date()
+    opcoes = []
+    for t in ficha.turmas:
+        enc = parse_iso(t.get("encerramento"))
+        encerrada = enc is not None and enc < hoje
+        if encerrada and not incluir_encerradas:
+            continue
+        curso = (t.get("curso") or "").strip().upper()
+        codigo = (t.get("codigo") or "").strip().upper()
+        try:
+            vagas = int(t.get("vagas") or 0)
+        except ValueError:
+            vagas = 0
+        inscritos = contagem.get(t.get("uid"), 0)
+        endereco = (t.get("endereco") or "").strip()
+        if endereco and not endereco.startswith("📍"):
+            endereco = "📍" + endereco
+        opcoes.append({
+            "id": t.get("uid"),
+            "curso": curso,
+            "local": nome_local_turma(t),
+            "turma": f"{codigo} - {curso}" if codigo else curso,
+            "codigo": codigo,
+            "dias_aula": (t.get("dias") or "").strip(),
+            "horario": (t.get("horario") or "").strip(),
+            "data_inicio": fmt_data(t.get("inicio")),
+            "encerramento": fmt_data(t.get("encerramento")),
+            "endereco_curso": endereco,
+            "vagas": vagas,
+            "inscritos": inscritos,
+            "restantes": max(vagas - inscritos, 0),
+            "esgotada": vagas > 0 and inscritos >= vagas,
+            "encerrada": encerrada,
+        })
+    return opcoes
+
+
+def agrupar_por_curso(opcoes):
+    grupos = OrderedDict()
+    for op in opcoes:
+        grupos.setdefault(op["curso"], []).append(op)
+    return [{"curso": c, "emoji": emoji_do_curso(c), "turmas": ts} for c, ts in grupos.items()]
+
+
+def opcao_por_id(ficha, opcao_id):
+    for op in montar_opcoes(ficha):
+        if op["id"] == str(opcao_id or ""):
+            return op
+    return None
+
+
+def preencher_turma(form_data, op):
+    for chave in ("curso", "local", "turma", "dias_aula", "horario",
+                  "data_inicio", "encerramento", "endereco_curso"):
+        form_data[chave] = op[chave]
+    form_data["opcao_id"] = op["id"]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# VALIDAÇÃO DA INSCRIÇÃO (mesmas regras do modelo original)
+# ══════════════════════════════════════════════════════════════════════════════
+def validar_nome(nome):
+    if not nome or len(nome.strip()) < 5:
+        return "Nome deve ter pelo menos 5 caracteres."
+    partes = [p for p in nome.strip().split() if p]
+    if len(partes) < 2:
+        return "Informe nome e sobrenome."
+    for p in partes:
+        if not NAME_PATTERN.fullmatch(p):
+            return "Nome contém caracteres inválidos."
+    return None
+
+
+def validar_cpf(cpf):
+    nums = re.sub(r"\D", "", cpf or "")
+    if len(nums) != 11 or len(set(nums)) == 1:
+        return "CPF inválido."
+    for i in range(2):
+        total = sum(int(nums[j]) * (10 + i - j) for j in range(9 + i))
+        esperado = (total * 10) % 11
+        esperado = 0 if esperado >= 10 else esperado
+        if esperado != int(nums[9 + i]):
+            return "CPF inválido."
+    return None
+
+
+def validar_telefone(tel):
+    nums = re.sub(r"\D", "", tel or "")
+    if len(nums) < 10 or len(nums) > 11:
+        return "Telefone inválido."
+    if nums[:2] not in VALID_DDDS:
+        return f"DDD {nums[:2]} inválido."
+    return None
+
+
+def validar_email(email, restrito):
+    if restrito:
+        if not ALLOWED_EMAIL_PATTERN.match(email or ""):
+            return "Use um e-mail Gmail, Hotmail, Outlook ou Yahoo."
+    elif not GENERIC_EMAIL_PATTERN.match(email or ""):
+        return "E-mail inválido."
+    return None
+
+
+def validar_nascimento(nascimento, idade_minima):
+    try:
+        dn = datetime.strptime(nascimento or "", "%d/%m/%Y")
+    except ValueError:
+        return "Data de nascimento inválida. Use o formato dd/mm/aaaa."
+    hoje = datetime.now(TZ)
+    idade = hoje.year - dn.year - ((hoje.month, hoje.day) < (dn.month, dn.day))
+    if idade < idade_minima or idade > 90:
+        return f"Idade permitida: de {idade_minima} até 90 anos."
+    return None
+
+
+def validar_cep(cep):
+    if not re.fullmatch(r"\d{5}-\d{3}", cep or ""):
+        return "CEP inválido. Formato: 00000-000."
+    return None
+
+
+def validar_dados_pessoais(form, ficha):
+    erros = []
+    for e in (validar_nome(form.get("nome", "")),
+              validar_cpf(form.get("cpf", "")),
+              validar_telefone(form.get("telefone", "")),
+              validar_nascimento(form.get("nascimento", ""), ficha.idade_minima or 0),
+              validar_email(form.get("email", ""), ficha.restringir_email),
+              validar_cep(form.get("cep", ""))):
+        if e:
+            erros.append(e)
+    if not form.get("bairro", "").strip():
+        erros.append("Informe seu bairro.")
+    if form.get("genero", "") not in GENEROS:
+        erros.append("Selecione o gênero.")
+    return erros
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# EDITOR DE FICHAS (formulário de criação)
+# ══════════════════════════════════════════════════════════════════════════════
+def form_vazio():
+    return {
+        "nome_projeto": "", "titulo": "", "subtitulo": "",
+        "beneficios": DEFAULTS["beneficios"],
+        "destaque_titulo": DEFAULTS["destaque_titulo"],
+        "destaque_texto": DEFAULTS["destaque_texto"],
+        "proximos_passos": DEFAULTS["proximos_passos"], "projeto_id": "", "planilha": "", "aba_dashboard": "", "aba_leads": "",
+        "cor_ficha": DEFAULT_COLOR, "idade_minima": "16", "slug": "",
+        "restringir_email": False, "inscricoes_abertas": True,
+        "locais": [{}], "turmas": [{}],
+    }
+
+
+def ficha_para_form(ficha):
+    return {
+        "nome_projeto": ficha.nome_projeto, "titulo": ficha.titulo,
+        "subtitulo": ficha.subtitulo or "", "beneficios": ficha.beneficios or "",
+        "destaque_titulo": ficha.destaque_titulo or "",
+        "destaque_texto": ficha.destaque_texto or "",
+        "proximos_passos": ficha.proximos_passos or "",
+        "projeto_id": str(ficha.projeto_id or ""),
+        "planilha": ficha.planilha_id or "",
+        "aba_dashboard": ficha.gid_dashboard or "",
+        "aba_leads": ficha.gid_leads or "",
+        "cor_ficha": ficha.cor or DEFAULT_COLOR,
+        "idade_minima": str(ficha.idade_minima if ficha.idade_minima is not None else 16),
+        "slug": ficha.slug, "restringir_email": bool(ficha.restringir_email),
+        "inscricoes_abertas": bool(ficha.inscricoes_abertas),
+        "locais": ficha.locais or [{}], "turmas": ficha.turmas or [{}],
+    }
+
+
+def ler_formulario_editor(req):
+    f = req.form
+    fd = {k: f.get(k, "").strip() for k in (
+        "nome_projeto", "titulo", "subtitulo", "beneficios", "destaque_titulo",
+        "destaque_texto", "proximos_passos", "cor_ficha", "idade_minima", "planilha", "projeto_id",
+        "aba_dashboard", "aba_leads")}
+    # se a planilha ficou vazia mas um link de aba foi colado, pega o código dele
+    if not fd["planilha"]:
+        for campo in ("aba_leads", "aba_dashboard"):
+            if "/spreadsheets/d/" in fd[campo]:
+                fd["planilha"] = fd[campo]
+                break
+    fd["slug"] = f.get("slug", "").strip().lower()
+    fd["restringir_email"] = bool(f.get("restringir_email"))
+    fd["inscricoes_abertas"] = bool(f.get("inscricoes_abertas"))
+
+    def lista(nome):
+        return [v.strip() for v in f.getlist(nome)]
+
+    nomes, regioes, enderecos = lista("local_nome[]"), lista("local_regiao[]"), lista("local_endereco[]")
+    fd["locais"] = [
+        {"nome": nomes[i],
+         "regiao": regioes[i] if i < len(regioes) else "",
+         "endereco": enderecos[i] if i < len(enderecos) else ""}
+        for i in range(len(nomes))
+    ]
+
+    campos = ["uid", "curso", "codigo", "local_idx", "sala", "horario", "vagas",
+              "dias", "inicio", "encerramento", "endereco"]
+    colunas = {c: lista(f"turma_{c}[]") for c in campos}
+    total = len(colunas["curso"])
+    fd["turmas"] = [{c: (colunas[c][i] if i < len(colunas[c]) else "") for c in campos}
+                    for i in range(total)]
+    return fd
+
+
+def validar_editor(fd, ficha_atual=None):
+    erros = {}
+    for campo, msg in [("nome_projeto", "Informe o nome do projeto."),
+                       ("titulo", "Informe o título."),
+                       ("subtitulo", "Informe o subtítulo/slogan."),
+                       ("beneficios", "Informe os benefícios.")]:
+        if not fd.get(campo):
+            erros[campo] = msg
+
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", fd.get("cor_ficha", "")):
+        erros["cor_ficha"] = "Escolha uma cor válida usando a paleta."
+
+    if not (fd.get("projeto_id", "").isdigit() and db.session.get(Projeto, int(fd["projeto_id"]))):
+        erros["projeto_id"] = "Escolha o projeto da ficha."
+    if extrair_id_planilha(fd.get("planilha")) is None:
+        erros["planilha"] = "Cole o link da planilha do Google (docs.google.com/spreadsheets/d/...) ou só o código dela."
+    for campo, nome in (("aba_dashboard", "Dashboard"), ("aba_leads", "Lista de leads")):
+        if extrair_gid(fd.get(campo)) is None:
+            erros[campo] = f"Cole o link da aba {nome} (com #gid=...) ou só o número do gid."
+        elif fd.get(campo) and not fd.get("planilha"):
+            erros["planilha"] = "Informe o código ou link da planilha."
+
+    try:
+        idade = int(fd.get("idade_minima") or 0)
+        if not 0 <= idade <= 90:
+            raise ValueError
+    except ValueError:
+        erros["idade_minima"] = "Idade mínima deve ser um número entre 0 e 90."
+
+    slug = fd.get("slug", "")
+    if slug:
+        if not SLUG_PATTERN.fullmatch(slug):
+            erros["slug"] = "Use de 3 a 60 caracteres: letras minúsculas, números e hífen."
+        else:
+            existe = Ficha.query.filter_by(slug=slug).first()
+            if existe and (not ficha_atual or existe.id != ficha_atual.id):
+                erros["slug"] = "Esse link já está sendo usado por outra ficha."
+
+    locais = fd.get("locais", [])
+    if not locais:
+        erros["locais"] = "Cadastre ao menos um local."
+    for i, local in enumerate(locais):
+        if not local.get("nome") or not local.get("endereco"):
+            erros["locais"] = f"Preencha nome e endereço do Local {i + 1}."
+            break
+
+    turmas = fd.get("turmas", [])
+    if not turmas:
+        erros["turmas"] = "Adicione ao menos uma turma."
+    for i, t in enumerate(turmas):
+        n = i + 1
+        faltando = [c for c in ("curso", "local_idx", "horario", "vagas", "dias",
+                                "inicio", "encerramento") if not t.get(c)]
+        if faltando:
+            erros["turmas"] = f"Preencha todos os campos obrigatórios da Turma {n}."
+            break
+        try:
+            idx = int(t["local_idx"])
+            if not 0 <= idx < len(locais):
+                raise ValueError
+        except ValueError:
+            erros["turmas"] = f"Escolha o local da Turma {n}."
+            break
+        try:
+            if int(t["vagas"]) < 1:
+                raise ValueError
+        except ValueError:
+            erros["turmas"] = f"Vagas da Turma {n} deve ser um número maior que zero."
+            break
+        ini, enc = parse_iso(t["inicio"]), parse_iso(t["encerramento"])
+        if not ini or not enc:
+            erros["turmas"] = f"Datas inválidas na Turma {n}."
+            break
+        if enc < ini:
+            erros["turmas"] = f"O encerramento da Turma {n} é antes da data de início."
+            break
+    return erros
+
+
+def ler_logo(arquivo):
+    """Retorna (bytes, mime, nome) ou levanta ValueError com a mensagem."""
+    if not arquivo or not arquivo.filename:
+        return None
+    ext = arquivo.filename.rsplit(".", 1)[-1].lower() if "." in arquivo.filename else ""
+    if ext not in LOGO_TIPOS:
+        raise ValueError("Formato de logo inválido. Use PNG, JPG, GIF, WebP ou SVG.")
+    dados = arquivo.read()
+    if not dados:
+        return None
+    if len(dados) > MAX_LOGO_MB * 1024 * 1024:
+        raise ValueError(f"O logo deve ter no máximo {MAX_LOGO_MB}MB.")
+    nome = re.sub(r"[^\w.\- ]", "", arquivo.filename)[:150] or f"logo.{ext}"
+    return dados, LOGO_TIPOS[ext], nome
+
+
+def aplicar_na_ficha(ficha, fd):
+    ficha.nome_projeto = fd["nome_projeto"]
+    ficha.titulo = fd["titulo"]
+    ficha.subtitulo = fd["subtitulo"]
+    ficha.beneficios = fd["beneficios"]
+    ficha.destaque_titulo = fd["destaque_titulo"]
+    ficha.destaque_texto = fd["destaque_texto"]
+    ficha.proximos_passos = fd["proximos_passos"]
+    ficha.projeto_id = int(fd["projeto_id"])
+    ficha.planilha_id = extrair_id_planilha(fd.get("planilha")) or None
+    ficha.gid_dashboard = (extrair_gid(fd.get("aba_dashboard")) or None) if ficha.planilha_id else None
+    ficha.gid_leads = (extrair_gid(fd.get("aba_leads")) or None) if ficha.planilha_id else None
+    ficha.cor = fd["cor_ficha"].lower()
+    ficha.idade_minima = int(fd["idade_minima"] or 0)
+    ficha.restringir_email = fd["restringir_email"]
+    ficha.inscricoes_abertas = fd["inscricoes_abertas"]
+    if fd.get("slug"):
+        ficha.slug = fd["slug"]
+    elif not ficha.slug:
+        ficha.slug = gerar_slug(fd["nome_projeto"])
+
+    locais = [{"nome": l["nome"], "regiao": l.get("regiao", ""), "endereco": l["endereco"]}
+              for l in fd["locais"]]
+    uids_existentes = {t.get("uid") for t in (ficha.turmas or [])}
+    turmas = []
+    for t in fd["turmas"]:
+        local = locais[int(t["local_idx"])]
+        uid = t.get("uid") if t.get("uid") in uids_existentes else uuid.uuid4().hex[:12]
+        turmas.append({
+            "uid": uid,
+            "curso": t["curso"],
+            "codigo": t.get("codigo", ""),
+            "local_idx": int(t["local_idx"]),
+            "local_nome": local["nome"],
+            "local_regiao": local["regiao"],
+            "sala": t.get("sala", ""),
+            "horario": t["horario"],
+            "vagas": int(t["vagas"]),
+            "dias": t["dias"],
+            "inicio": t["inicio"],
+            "encerramento": t["encerramento"],
+            "endereco": t.get("endereco") or local["endereco"],
+        })
+    ficha.locais = locais
+    ficha.turmas = turmas
+
+
+def avisar_planilha(ficha):
+    if ficha.planilha_id:
+        problema = testar_planilha(ficha.planilha_id, ficha.gid_leads)
+        if problema:
+            flash(f"Atenção, planilha: {problema}. As inscrições continuam salvas aqui na Fichly.", "warn")
+
+
+def render_editor(fd, ficha=None, erros=None, aviso_logo=False, externo=None):
+    return render_template(
+        "editor.html", fd=fd, ficha=ficha, erros=erros or {}, max_mb=MAX_LOGO_MB, externo=externo,
+        base_template="base_externo.html" if externo else "base.html",
+        aviso_logo=aviso_logo, email_servico=email_conta_servico(),
+        projetos=Projeto.query.order_by(Projeto.nome).all(),
+        link_base=url_for("ficha_publica", slug="x", _external=True)[:-1],
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ROTAS — CONTA
+# ══════════════════════════════════════════════════════════════════════════════
+@app.route("/")
+def inicio():
+    if g.user:
+        return redirect(url_for("painel"))
+    return render_template("landing.html")
+
+
+@app.route("/cadastro", methods=["GET", "POST"])
+def cadastro():
+    if g.user:
+        return redirect(url_for("painel"))
+    dados, erro = {}, None
+    if request.method == "POST":
+        dados = {k: request.form.get(k, "").strip() for k in ("nome", "email")}
+        senha = request.form.get("senha", "")
+        dados["email"] = dados["email"].lower()
+        if len(dados["nome"]) < 2:
+            erro = "Informe seu nome."
+        elif not GENERIC_EMAIL_PATTERN.match(dados["email"]):
+            erro = "Informe um e-mail válido."
+        elif len(senha) < 6:
+            erro = "A senha precisa ter pelo menos 6 caracteres."
+        elif senha != request.form.get("senha2", ""):
+            erro = "As senhas não conferem."
+        elif Usuario.query.filter_by(email=dados["email"]).first():
+            erro = "Já existe uma conta com esse e-mail."
+        else:
+            u = Usuario(nome=dados["nome"], email=dados["email"],
+                        senha_hash=generate_password_hash(senha))
+            db.session.add(u)
+            db.session.commit()
+            session.clear()
+            session.permanent = True
+            session["uid"] = u.id
+            flash(f"Bem-vindo(a) à Fichly, {u.nome.split()[0]}! Crie sua primeira ficha.", "success")
+            return redirect(url_for("painel"))
+    return render_template("auth.html", modo="cadastro", dados=dados, erro=erro)
+
+
+@app.route("/entrar", methods=["GET", "POST"])
+def entrar():
+    if g.user:
+        return redirect(url_for("painel"))
+    dados, erro = {}, None
+    if request.method == "POST":
+        dados = {"email": request.form.get("email", "").strip().lower()}
+        u = Usuario.query.filter_by(email=dados["email"]).first()
+        if not u or not check_password_hash(u.senha_hash, request.form.get("senha", "")):
+            erro = "E-mail ou senha incorretos."
+        else:
+            session.clear()
+            session.permanent = True
+            session["uid"] = u.id
+            destino = request.args.get("next", "")
+            if not destino.startswith("/") or destino.startswith("//"):
+                destino = url_for("painel")
+            return redirect(destino)
+    return render_template("auth.html", modo="entrar", dados=dados, erro=erro)
+
+
+@app.route("/sair", methods=["POST"])
+def sair():
+    session.clear()
+    return redirect(url_for("inicio"))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ROTAS — PAINEL
+# ══════════════════════════════════════════════════════════════════════════════
+@app.route("/painel")
+@login_required
+def painel():
+    """Depois do login: escolher qual projeto acessar."""
+    projetos = Projeto.query.order_by(Projeto.nome).all()
+    n_fichas = dict(db.session.query(Ficha.projeto_id, func.count(Ficha.id))
+                    .filter(or_(Ficha.status_aprovacao.is_(None), Ficha.status_aprovacao != "pendente"))
+                    .group_by(Ficha.projeto_id).all())
+    n_pend = dict(db.session.query(Ficha.projeto_id, func.count(Ficha.id))
+                  .filter(Ficha.status_aprovacao == "pendente").group_by(Ficha.projeto_id).all())
+    n_leads = dict(db.session.query(Ficha.projeto_id, func.count(Inscricao.id))
+                   .join(Inscricao, Inscricao.ficha_id == Ficha.id).group_by(Ficha.projeto_id).all())
+    sem_projeto = Ficha.query.filter(Ficha.projeto_id.is_(None)).order_by(Ficha.nome_projeto).all()
+    return render_template("projetos.html", projetos=projetos, n_fichas=n_fichas,
+                           n_leads=n_leads, n_pend=n_pend, sem_projeto=sem_projeto)
+
+
+@app.route("/projetos/novo", methods=["POST"])
+@login_required
+def novo_projeto():
+    nome = re.sub(r"\s+", " ", request.form.get("nome", "")).strip().upper()[:80]
+    if len(nome) < 2:
+        flash("Digite o nome do projeto.", "error")
+    elif Projeto.query.filter(func.upper(Projeto.nome) == nome).first():
+        flash(f"O projeto {nome} já existe.", "error")
+    else:
+        pr = Projeto(nome=nome, criado_por=g.user.nome)
+        db.session.add(pr)
+        db.session.commit()
+        flash(f"Projeto {nome} adicionado.", "success")
+        return redirect(url_for("projeto_home", pid=pr.id))
+    return redirect(url_for("painel"))
+
+
+def fichas_aprovadas(pr):
+    return pr.fichas.filter(or_(Ficha.status_aprovacao.is_(None), Ficha.status_aprovacao != "pendente"))
+
+
+def projeto_ou_404(pid):
+    pr = db.session.get(Projeto, pid)
+    if not pr:
+        abort(404)
+    return pr
+
+
+@app.route("/p/<int:pid>")
+@login_required
+def projeto_home(pid):
+    pr = projeto_ou_404(pid)
+    fichas = fichas_aprovadas(pr).order_by(Ficha.atualizado_em.desc()).all()
+    pendentes = pr.fichas.filter(Ficha.status_aprovacao == "pendente").order_by(Ficha.criado_em.desc()).all()
+    contagens = dict(db.session.query(Inscricao.ficha_id, func.count(Inscricao.id))
+                     .filter(Inscricao.ficha_id.in_([f.id for f in fichas] or [0]))
+                     .group_by(Inscricao.ficha_id).all())
+    link_solic = (url_for("solicitar_ficha", token=pr.token_solicitacao, _external=True)
+                  if pr.token_solicitacao else None)
+    return render_template("projeto.html", pr=pr, fichas=fichas, contagens=contagens,
+                           pendentes=pendentes, link_solic=link_solic,
+                           total_leads=sum(contagens.values()), paleta=montar_paleta)
+
+
+# ── Link de solicitação de ficha (pessoa de fora preenche, equipe aprova) ─────
+@app.route("/p/<int:pid>/solicitacao/link", methods=["POST"])
+@login_required
+def gerar_link_solicitacao(pid):
+    pr = projeto_ou_404(pid)
+    if request.form.get("acao") == "desativar":
+        pr.token_solicitacao = None
+        flash("Link de solicitação desativado. Quem tiver o link antigo não consegue mais enviar.", "success")
+    else:
+        pr.token_solicitacao = secrets.token_urlsafe(16)
+        pr.token_criado_por = g.user.id
+        flash("Novo link de solicitação gerado. O link anterior (se havia) parou de funcionar.", "success")
+    db.session.commit()
+    return redirect(url_for("projeto_home", pid=pid))
+
+
+def projeto_por_token(token):
+    pr = Projeto.query.filter_by(token_solicitacao=token).first() if token else None
+    if not pr:
+        abort(404)
+    return pr
+
+
+@app.route("/s/<token>", methods=["GET", "POST"])
+def solicitar_ficha(token):
+    """Formulário de criação de ficha para quem NÃO tem login. Vira uma ficha pendente."""
+    pr = projeto_por_token(token)
+    if request.method == "GET":
+        fd = form_vazio()
+        fd["projeto_id"] = str(pr.id)
+        return render_editor(fd, externo=pr)
+    fd = ler_formulario_editor(request)
+    fd["projeto_id"] = str(pr.id)
+    fd["slug"] = ""
+    fd["planilha"] = fd["aba_dashboard"] = fd["aba_leads"] = ""
+    fd["inscricoes_abertas"] = True
+    fd["solicitante_nome"] = request.form.get("solicitante_nome", "").strip()[:120]
+    fd["solicitante_contato"] = request.form.get("solicitante_contato", "").strip()[:160]
+    erros = validar_editor(fd)
+    if len(fd["solicitante_nome"]) < 3:
+        erros["solicitante_nome"] = "Informe seu nome."
+    if len(fd["solicitante_contato"]) < 8:
+        erros["solicitante_contato"] = "Informe seu WhatsApp ou e-mail."
+    try:
+        logo1 = ler_logo(request.files.get("logo1_file"))
+        logo2 = ler_logo(request.files.get("logo2_file"))
+    except ValueError as exc:
+        erros["logo"] = str(exc)
+        logo1 = logo2 = None
+    if erros:
+        enviou_logo = any(request.files.get(k) and request.files[k].filename
+                          for k in ("logo1_file", "logo2_file"))
+        return render_editor(fd, erros=erros, aviso_logo=enviou_logo, externo=pr)
+    dono = db.session.get(Usuario, pr.token_criado_por or 0) or Usuario.query.order_by(Usuario.id).first()
+    ficha = Ficha(usuario_id=dono.id, status_aprovacao="pendente",
+                  solicitante_nome=fd["solicitante_nome"], solicitante_contato=fd["solicitante_contato"])
+    aplicar_na_ficha(ficha, fd)
+    if logo1:
+        ficha.logo1, ficha.logo1_mime, ficha.logo1_nome = logo1
+    if logo2:
+        ficha.logo2, ficha.logo2_mime, ficha.logo2_nome = logo2
+    db.session.add(ficha)
+    db.session.commit()
+    return render_template("solicitacao_enviada.html", pr=pr, ficha=ficha)
+
+
+@app.route("/painel/fichas/<int:fid>/aprovar", methods=["POST"])
+@login_required
+def aprovar_ficha(fid):
+    ficha = ficha_do_usuario(fid)
+    ficha.status_aprovacao = "aprovada"
+    ficha.atualizado_em = agora()
+    db.session.commit()
+    flash("✅ Ficha APROVADA e publicada. O link já está funcionando.", "success")
+    avisar_planilha(ficha)
+    return redirect(url_for("detalhe_ficha", fid=fid))
+
+
+@app.route("/painel/nova", methods=["GET", "POST"])
+@login_required
+def nova_ficha():
+    if request.method == "GET":
+        fd = form_vazio()
+        fd["projeto_id"] = request.args.get("projeto", "")
+        return render_editor(fd)
+    fd = ler_formulario_editor(request)
+    erros = validar_editor(fd)
+    try:
+        logo1 = ler_logo(request.files.get("logo1_file"))
+        logo2 = ler_logo(request.files.get("logo2_file"))
+    except ValueError as exc:
+        erros["logo"] = str(exc)
+        logo1 = logo2 = None
+    if erros:
+        enviou_logo = any(request.files.get(k) and request.files[k].filename
+                          for k in ("logo1_file", "logo2_file"))
+        return render_editor(fd, erros=erros, aviso_logo=enviou_logo)
+
+    ficha = Ficha(usuario_id=g.user.id)
+    aplicar_na_ficha(ficha, fd)
+    if logo1:
+        ficha.logo1, ficha.logo1_mime, ficha.logo1_nome = logo1
+    if logo2:
+        ficha.logo2, ficha.logo2_mime, ficha.logo2_nome = logo2
+    db.session.add(ficha)
+    db.session.commit()
+    flash("Ficha criada! Confira abaixo como ela ficou e compartilhe o link.", "success")
+    avisar_planilha(ficha)
+    return redirect(url_for("detalhe_ficha", fid=ficha.id))
+
+
+@app.route("/painel/fichas/<int:fid>/editar", methods=["GET", "POST"])
+@login_required
+def editar_ficha(fid):
+    ficha = ficha_do_usuario(fid)
+    if request.method == "GET":
+        return render_editor(ficha_para_form(ficha), ficha=ficha)
+    fd = ler_formulario_editor(request)
+    erros = validar_editor(fd, ficha_atual=ficha)
+    try:
+        logo1 = ler_logo(request.files.get("logo1_file"))
+        logo2 = ler_logo(request.files.get("logo2_file"))
+    except ValueError as exc:
+        erros["logo"] = str(exc)
+        logo1 = logo2 = None
+    if erros:
+        enviou_logo = any(request.files.get(k) and request.files[k].filename
+                          for k in ("logo1_file", "logo2_file"))
+        return render_editor(fd, ficha=ficha, erros=erros, aviso_logo=enviou_logo)
+
+    aplicar_na_ficha(ficha, fd)
+    for n, novo in ((1, logo1), (2, logo2)):
+        if novo:
+            setattr(ficha, f"logo{n}", novo[0])
+            setattr(ficha, f"logo{n}_mime", novo[1])
+            setattr(ficha, f"logo{n}_nome", novo[2])
+        elif request.form.get(f"remover_logo{n}"):
+            setattr(ficha, f"logo{n}", None)
+            setattr(ficha, f"logo{n}_mime", None)
+            setattr(ficha, f"logo{n}_nome", None)
+    ficha.atualizado_em = agora()
+    db.session.commit()
+    flash("Alterações salvas. A ficha pública já está atualizada.", "success")
+    avisar_planilha(ficha)
+    return redirect(url_for("detalhe_ficha", fid=ficha.id))
+
+
+@app.route("/painel/fichas/<int:fid>")
+@login_required
+def detalhe_ficha(fid):
+    ficha = ficha_do_usuario(fid)
+    pendentes = 0
+    if ficha.planilha_id:
+        pendentes = ficha.inscricoes.filter(
+            or_(Inscricao.planilha_status.is_(None), Inscricao.planilha_status == "erro")).count()
+    opcoes = montar_opcoes(ficha, incluir_encerradas=True)
+    total = ficha.inscricoes.count()
+    return render_template("detalhe.html", ficha=ficha, opcoes=opcoes, total=total,
+                           pal=montar_paleta(ficha.cor), pendentes=pendentes,
+                           mensagem=mensagem_pronta(ficha),
+                           qr_publico=url_for("qrcode_publico", slug=ficha.slug, _external=True), link_dashboard=link_aba(ficha.planilha_id, ficha.gid_dashboard),
+                           link_leads=link_aba(ficha.planilha_id, ficha.gid_leads),
+                           email_servico=email_conta_servico(),
+                           link=url_for("ficha_publica", slug=ficha.slug, _external=True))
+
+
+@app.route("/painel/fichas/<int:fid>/status", methods=["POST"])
+@login_required
+def alternar_status(fid):
+    ficha = ficha_do_usuario(fid)
+    ficha.inscricoes_abertas = not ficha.inscricoes_abertas
+    db.session.commit()
+    flash("Inscrições abertas." if ficha.inscricoes_abertas else "Inscrições encerradas.", "success")
+    return redirect(request.form.get("voltar_para") or url_for("detalhe_ficha", fid=fid))
+
+
+def mensagem_pronta(ficha):
+    link = url_for("ficha_publica", slug=ficha.slug, _external=True)
+    partes = [f"Segue o link da ficha ( {ficha.nome_projeto.upper()} ):", "", f"FICHA: {link}"]
+    if ficha.planilha_id:
+        partes += ["", "📊 Dashboard:", "", link_aba(ficha.planilha_id, ficha.gid_dashboard),
+                   "", "📋 Lista de leads:", "", link_aba(ficha.planilha_id, ficha.gid_leads)]
+    return "\n".join(partes)
+
+
+@app.route("/painel/fichas/<int:fid>/planilha/reenviar", methods=["POST"])
+@login_required
+def reenviar_planilha(fid):
+    ficha = ficha_do_usuario(fid)
+    if not ficha.planilha_id:
+        flash("Essa ficha não tem planilha configurada.", "error")
+        return redirect(url_for("detalhe_ficha", fid=fid))
+    problema = testar_planilha(ficha.planilha_id, ficha.gid_leads)
+    if problema:
+        flash(f"Não foi possível enviar: {problema}.", "error")
+        return redirect(url_for("detalhe_ficha", fid=fid))
+    ids = [i.id for i in ficha.inscricoes.filter(
+        or_(Inscricao.planilha_status.is_(None), Inscricao.planilha_status == "erro"))
+        .order_by(Inscricao.criado_em).all()]
+    for iid in ids:
+        Inscricao.query.filter_by(id=iid).update({"planilha_status": None})
+    db.session.commit()
+    EXECUTOR_PLANILHA.submit(_reenviar_em_ordem, ids)
+    flash(f"Enviando {len(ids)} inscrição(ões) para a planilha. Atualize a página em alguns segundos.", "success")
+    return redirect(url_for("detalhe_ficha", fid=fid))
+
+
+def _reenviar_em_ordem(ids):
+    for iid in ids:
+        _enviar_inscricao_planilha(iid)
+
+
+@app.route("/painel/fichas/<int:fid>/duplicar", methods=["POST"])
+@login_required
+def duplicar_ficha(fid):
+    orig = ficha_do_usuario(fid)
+    nova = Ficha(usuario_id=g.user.id)
+    for col in ("nome_projeto", "titulo", "subtitulo", "beneficios", "destaque_titulo",
+                "destaque_texto", "proximos_passos", "cor", "idade_minima",
+                "restringir_email", "projeto_id", "planilha_id", "gid_dashboard", "gid_leads", "locais_json", "logo1", "logo1_mime", "logo1_nome",
+                "logo2", "logo2_mime", "logo2_nome"):
+        setattr(nova, col, getattr(orig, col))
+    nova.nome_projeto = (orig.nome_projeto + " (cópia)")[:120]
+    nova.slug = gerar_slug(orig.nome_projeto)
+    nova.inscricoes_abertas = False
+    turmas = orig.turmas
+    for t in turmas:
+        t["uid"] = uuid.uuid4().hex[:12]
+    nova.turmas = turmas
+    db.session.add(nova)
+    db.session.commit()
+    flash("Ficha duplicada (com inscrições fechadas). Ajuste o que precisar e abra as inscrições.", "success")
+    return redirect(url_for("editar_ficha", fid=nova.id))
+
+
+@app.route("/painel/fichas/<int:fid>/excluir", methods=["POST"])
+@login_required
+def excluir_ficha(fid):
+    ficha = ficha_do_usuario(fid)
+    nome = ficha.nome_projeto
+    pid = ficha.projeto_id
+    db.session.delete(ficha)
+    db.session.commit()
+    flash(f"Ficha “{nome}” excluída.", "success")
+    return redirect(url_for("projeto_home", pid=pid) if pid else url_for("painel"))
+
+
+@app.route("/painel/fichas/<int:fid>/qrcode.png")
+@login_required
+def qrcode_png(fid):
+    return _resposta_qrcode(ficha_do_usuario(fid))
+
+
+def _resposta_qrcode(ficha):
+    import qrcode
+    from qrcode.image.pure import PyPNGImage
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=3)
+    qr.add_data(url_for("ficha_publica", slug=ficha.slug, _external=True))
+    qr.make(fit=True)
+    buf = io.BytesIO()
+    qr.make_image(image_factory=PyPNGImage).save(buf)
+    resp = Response(buf.getvalue(), mimetype="image/png")
+    resp.headers["Cache-Control"] = "public, max-age=600"
+    if request.args.get("baixar"):
+        resp.headers["Content-Disposition"] = f'attachment; filename="qrcode-{ficha.slug}.png"'
+    return resp
+
+
+@app.route("/f/<slug>/qrcode.png")
+def qrcode_publico(slug):
+    """QR Code público da ficha (é só o link dela). Usado na mensagem copiada,
+    para a imagem aparecer quando colada em e-mail, Google Docs, Word etc."""
+    ficha = Ficha.query.filter_by(slug=slug).first_or_404()
+    if ficha.pendente:
+        abort(404)
+    return _resposta_qrcode(ficha)
+
+
+def _filtrar_inscricoes(ficha):
+    q = ficha.inscricoes
+    turma = request.args.get("turma", "").strip()
+    busca = request.args.get("q", "").strip()
+    if turma:
+        q = q.filter(Inscricao.turma_uid == turma)
+    if busca:
+        digitos = re.sub(r"\D", "", busca)
+        condicoes = [Inscricao.nome.ilike(f"%{busca}%"), Inscricao.protocolo.ilike(f"%{busca}%")]
+        if digitos:
+            condicoes += [Inscricao.cpf.like(f"%{digitos}%"), Inscricao.telefone.like(f"%{digitos}%")]
+        q = q.filter(or_(*condicoes))
+    return q.order_by(Inscricao.criado_em.desc()), turma, busca
+
+
+@app.route("/painel/fichas/<int:fid>/inscritos")
+@login_required
+def inscritos(fid):
+    ficha = ficha_do_usuario(fid)
+    q, turma, busca = _filtrar_inscricoes(ficha)
+    return render_template("inscritos.html", ficha=ficha, inscricoes=q.limit(300).all(),
+                           opcoes=montar_opcoes(ficha, incluir_encerradas=True),
+                           turma_sel=turma, busca=busca, total=ficha.inscricoes.count())
+
+
+@app.route("/painel/fichas/<int:fid>/inscritos.csv")
+@login_required
+def exportar_csv(fid):
+    ficha = ficha_do_usuario(fid)
+    q, _, _ = _filtrar_inscricoes(ficha)
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";")
+    w.writerow(["Data", "Protocolo", "Nome", "Gênero", "CPF", "Nascimento", "Whatsapp",
+                "Email", "CEP", "Bairro", "Local do Curso", "Curso", "Turma", "Dias de Aula",
+                "Horário", "Data de Início", "Encerramento", "Endereço do Curso", "Como Conheceu"])
+    for i in q.yield_per(1000):
+        w.writerow([i.criado_em.strftime("%d/%m/%Y %H:%M:%S") if i.criado_em else "",
+                    i.protocolo, i.nome, i.genero, i.cpf, i.nascimento, i.telefone, i.email,
+                    i.cep, i.bairro, i.local, i.curso, i.turma, i.dias_aula, i.horario,
+                    i.data_inicio, i.encerramento, i.endereco_curso, i.como_conheceu])
+    nome = f"inscritos-{ficha.slug}-{datetime.now(TZ):%Y%m%d}.csv"
+    return Response("﻿" + buf.getvalue(), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{nome}"'})
+
+
+@app.route("/painel/fichas/<int:fid>/inscritos/<int:iid>/excluir", methods=["POST"])
+@login_required
+def excluir_inscricao(fid, iid):
+    ficha = ficha_do_usuario(fid)
+    insc = db.session.get(Inscricao, iid)
+    if not insc or insc.ficha_id != ficha.id:
+        abort(404)
+    db.session.delete(insc)
+    db.session.commit()
+    flash(f"Inscrição de {insc.nome} removida (a vaga foi liberada).", "success")
+    return redirect(url_for("inscritos", fid=fid))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CONTROLE DE LEADS (mesmas abas da planilha)
+# ══════════════════════════════════════════════════════════════════════════════
+ABAS_LEADS = [
+    ("inscricoes", "Inscrições"), ("conferencias", "Conferências"),
+    ("filtradas", "Inscrições - Filtradas"), ("matriculas", "Matrículas"),
+    ("dashboard", "Dashboard"), ("portal", "Portal"),
+]
+EMAILS_SUSPEITOS = ("naoresponde", "nao.responde", "naotem", "teste@", "test@", "sememail", "nenhum@")
+POR_PAGINA = 100
+ORDEM_FAIXAS = ["Até 17", "18 a 24", "25 a 29", "30 a 39", "40 a 49", "50 a 59", "60 ou mais", "Não informado"]
+SIM_NAO = {"sim": True, "nao": False}
+
+
+def idade_de(nasc):
+    try:
+        dn = datetime.strptime(nasc or "", "%d/%m/%Y").date()
+    except ValueError:
+        return None
+    hoje = datetime.now(TZ).date()
+    return hoje.year - dn.year - ((hoje.month, hoje.day) < (dn.month, dn.day))
+
+
+def faixa_etaria(idade):
+    if idade is None:
+        return "Não informado"
+    for limite, nome in ((17, "Até 17"), (24, "18 a 24"), (29, "25 a 29"), (39, "30 a 39"),
+                         (49, "40 a 49"), (59, "50 a 59")):
+        if idade <= limite:
+            return nome
+    return "60 ou mais"
+
+
+def filtros_leads():
+    a = request.args
+    return {k: a.get(k, "").strip() for k in
+            ("ficha", "curso", "turma", "local", "obs", "mtr", "em_turma", "alocada", "bairro", "de", "ate", "q")}
+
+
+# ── Consultas (filtro e contagem no banco) ────────────────────────────────────
+def base_leads(pr, f):
+    ids_fichas = db.session.query(Ficha.id).filter(Ficha.projeto_id == pr.id)
+    q = Inscricao.query.filter(Inscricao.ficha_id.in_(ids_fichas))
+    if f["ficha"].isdigit():
+        q = q.filter(Inscricao.ficha_id == int(f["ficha"]))
+    if f["curso"]:
+        q = q.filter(Inscricao.curso == f["curso"])
+    if f["turma"]:
+        q = q.filter(Inscricao.turma_uid == f["turma"])
+    if f["local"]:
+        q = q.filter(Inscricao.local == f["local"])
+    if f["obs"] == "_erro":
+        q = q.filter(Inscricao.obs.ilike("ERRO%"))
+    elif f["obs"] == "_vazio":
+        q = q.filter(or_(Inscricao.obs.is_(None), Inscricao.obs == ""))
+    elif f["obs"]:
+        q = q.filter(Inscricao.obs == f["obs"])
+    for campo in ("mtr", "em_turma"):
+        if f[campo] in SIM_NAO:
+            col = getattr(Inscricao, campo)
+            q = q.filter(col.is_(True) if SIM_NAO[f[campo]] else or_(col.is_(False), col.is_(None)))
+    if f["alocada"] == "_sem":
+        q = q.filter(or_(Inscricao.turma_alocada.is_(None), Inscricao.turma_alocada == ""))
+    elif f["alocada"]:
+        q = q.filter(Inscricao.turma_alocada == f["alocada"])
+    if f["bairro"]:
+        q = q.filter(Inscricao.bairro.ilike(f["bairro"]))
+    de, ate = parse_iso(f["de"]), parse_iso(f["ate"])
+    if de:
+        q = q.filter(Inscricao.criado_em >= datetime.combine(de, datetime.min.time()))
+    if ate:
+        q = q.filter(Inscricao.criado_em < datetime.combine(ate + timedelta(days=1), datetime.min.time()))
+    if f["q"]:
+        dig = re.sub(r"\D", "", f["q"])
+        cond = [Inscricao.nome.ilike(f"%{f['q']}%"), Inscricao.protocolo.ilike(f"%{f['q']}%"),
+                Inscricao.email.ilike(f"%{f['q']}%")]
+        if dig:
+            cond += [Inscricao.cpf.like(f"%{dig}%"), Inscricao.telefone.like(f"%{dig}%")]
+        q = q.filter(or_(*cond))
+    return q
+
+
+def query_leads(pr, f):
+    return base_leads(pr, f).order_by(Inscricao.criado_em.desc(), Inscricao.id.desc())
+
+
+def q_unicos(base):
+    """Igual à aba INSCRIÇÕES - FILTRADAS: uma linha por CPF + CURSO, a PRIMEIRA inscrição."""
+    primeiros = base.with_entities(func.min(Inscricao.id)).group_by(Inscricao.cpf, Inscricao.curso)
+    return Inscricao.query.filter(Inscricao.id.in_(primeiros.statement))
+
+
+def ordem_planilha(q):
+    """Mesma ordem da planilha: por data de envio, da primeira para a última."""
+    return q.order_by(Inscricao.criado_em.asc(), Inscricao.id.asc())
+
+
+def q_erros_provaveis(base):
+    """Inscrições que provavelmente merecem um ERRO! na OBS (ainda sem OBS)."""
+    cpf_rep = (base.with_entities(Inscricao.cpf).group_by(Inscricao.cpf, Inscricao.curso)
+               .having(func.count(Inscricao.id) > 1))
+    tel_rep = (base.filter(Inscricao.telefone.isnot(None), Inscricao.telefone != "")
+               .with_entities(Inscricao.telefone).group_by(Inscricao.telefone)
+               .having(func.count(func.distinct(Inscricao.cpf)) > 1))
+    ano_limite = str(datetime.now(TZ).year - 18)
+    return q_unicos(base).filter(or_(Inscricao.obs.is_(None), Inscricao.obs == "")).filter(or_(
+        Inscricao.cpf.in_(cpf_rep.statement),
+        Inscricao.telefone.in_(tel_rep.statement),
+        *[Inscricao.email.ilike(f"%{e}%") for e in EMAILS_SUSPEITOS],
+        func.substr(Inscricao.nascimento, 7, 4) >= ano_limite,
+    ))
+
+
+def rotulos_conferencia(base, linhas_):
+    """Motivo sugerido (com a opção de OBS correspondente) para as linhas mostradas."""
+    cpfs = list({i.cpf for i in linhas_ if i.cpf})
+    tels = list({i.telefone for i in linhas_ if i.telefone})
+    rep_curso, por_tel = {}, {}
+    if cpfs:
+        rep_curso = {(c, cu): n for c, cu, n in (base.filter(Inscricao.cpf.in_(cpfs))
+                     .with_entities(Inscricao.cpf, Inscricao.curso, func.count(Inscricao.id))
+                     .group_by(Inscricao.cpf, Inscricao.curso).all())}
+    if tels:
+        por_tel = dict(base.filter(Inscricao.telefone.in_(tels))
+                       .with_entities(Inscricao.telefone, func.count(func.distinct(Inscricao.cpf)))
+                       .group_by(Inscricao.telefone).all())
+    out = []
+    for i in linhas_:
+        probs = []
+        n = rep_curso.get((i.cpf, i.curso), 0)
+        if n > 1:
+            probs.append(("bad", f"Inscreveu {n}x no mesmo curso", "ERRO! - REPETIDO"))
+        if por_tel.get(i.telefone, 0) > 1:
+            probs.append(("warn", "WhatsApp usado por outro CPF", "ERRO! - TELEFONE"))
+        if any(e in (i.email or "").lower() for e in EMAILS_SUSPEITOS):
+            probs.append(("warn", "E-mail parece falso", ""))
+        idade = idade_de(i.nascimento)
+        if idade is not None and idade < 18:
+            probs.append(("warn", f"Menor de 18 anos ({idade})", "ERRO! IDADE -18"))
+        out.append((i, probs or [("warn", "Conferir", "")]))
+    return out
+
+
+def paginar(q, por_pagina=POR_PAGINA):
+    try:
+        pag = max(1, int(request.args.get("pag", 1)))
+    except ValueError:
+        pag = 1
+    total = q.order_by(None).count()
+    paginas = max(1, -(-total // por_pagina))
+    pag = min(pag, paginas)
+    itens = q.limit(por_pagina).offset((pag - 1) * por_pagina).all()
+    return itens, {"pag": pag, "paginas": paginas, "total": total, "por_pagina": por_pagina,
+                   "de": (pag - 1) * por_pagina + 1 if total else 0,
+                   "ate": min(pag * por_pagina, total)}
+
+
+def turmas_do_projeto(pr):
+    """uid -> dados da turma ofertada na ficha (curso, local, vagas...)."""
+    mapa = {}
+    for f in fichas_aprovadas(pr).all():
+        for op in montar_opcoes(f, incluir_encerradas=True):
+            op["ficha"] = f.nome_projeto
+            mapa[op["id"]] = op
+    return mapa
+
+
+def vagas_por_curso(pr, turmas):
+    """Vagas de cada curso: a soma das turmas das fichas, ou o número digitado na aba Conferências."""
+    soma = {}
+    for t in turmas.values():
+        soma[t["curso"]] = soma.get(t["curso"], 0) + (t["vagas"] or 0)
+    soma.update({k: v for k, v in pr.vagas_cursos.items() if isinstance(v, int)})
+    return soma
+
+
+def ordenar(pares, top=None, normalizar=None, vazio="Não informado"):
+    c = {}
+    for k, v in pares:
+        k = normalizar(k) if normalizar else k
+        k = k if (k is not None and str(k).strip()) else vazio
+        c[k] = c.get(k, 0) + v
+    ordenado = sorted(c.items(), key=lambda kv: (-kv[1], str(kv[0])))
+    if top and len(ordenado) > top:
+        resto = sum(v for _, v in ordenado[top:])
+        ordenado = ordenado[:top] + [("Outros", resto)]
+    return ordenado
+
+
+def resumo_matriculas(base):
+    """Os 4 números da planilha (Conferências / Dashboard), numa consulta só."""
+    hoje = datetime.now(TZ).date()
+    ini = datetime.combine(hoje, datetime.min.time())
+    u = q_unicos(base).order_by(None)
+    tot, mtr, em_turma, hoje_n = u.with_entities(
+        func.count(Inscricao.id),
+        func.sum(case((Inscricao.mtr.is_(True), 1), else_=0)),
+        func.sum(case((Inscricao.em_turma.is_(True), 1), else_=0)),
+        func.sum(case((Inscricao.criado_em >= ini, 1), else_=0)),
+    ).one()
+    return {"total": int(tot or 0), "mtr": int(mtr or 0), "em_turma": int(em_turma or 0), "hoje": int(hoje_n or 0)}
+
+
+def _agregados_unicos(base):
+    """Calcula as linhas da aba MATRÍCULAS uma vez (CTE) e devolve todas as contagens
+    do dashboard numa única consulta: {dimensão: {valor: quantidade}}."""
+    hoje = datetime.now(TZ).date()
+    nasc = Inscricao.nascimento
+    idade = case((nasc.like("__/__/____"), (hoje.year - cast(func.substr(nasc, 7, 4), Integer))
+                  - case((func.substr(nasc, 4, 2).op("||")(func.substr(nasc, 1, 2)) > hoje.strftime("%m%d"), 1), else_=0)),
+                 else_=None)
+    u = q_unicos(base).with_entities(
+        Inscricao.curso.label("curso"), Inscricao.local.label("local"),
+        func.lower(func.trim(Inscricao.bairro)).label("bairro"), Inscricao.genero.label("genero"),
+        Inscricao.como_conheceu.label("como"), Inscricao.ficha_id.label("ficha"),
+        Inscricao.turma_alocada.label("alocada"), Inscricao.obs.label("obs"),
+        Inscricao.mtr.label("mtr"), idade.label("idade"),
+        func.date(Inscricao.criado_em).label("dia"),
+    ).cte("u")
+    partes = [select(literal(dim).label("dim"), cast(u.c[dim], String).label("k"), func.count().label("n"))
+              .group_by(u.c[dim]) for dim in ("curso", "local", "bairro", "genero", "como", "ficha",
+                                              "alocada", "obs", "idade", "dia")]
+    partes.append(select(literal("mtr_curso").label("dim"), cast(u.c.curso, String), func.count())
+                  .where(u.c.mtr.is_(True)).group_by(u.c.curso))
+    out = {}
+    for dim, k, n in db.session.execute(union_all(*partes)).all():
+        out.setdefault(dim, {})[k] = n
+    return out
+
+
+def _pizza(itens):
+    tot = sum(v for _, v in itens) or 1
+    return [(k, v, round(v * 100 / tot, 1)) for k, v in itens]
+
+
+def montar_dashboard(pr, f, turmas):
+    base = base_leads(pr, f).order_by(None)
+    ag = _agregados_unicos(base)
+    pares = lambda dim: list(ag.get(dim, {}).items())
+    res = resumo_matriculas(base)
+
+    # inscrições por data (todas as datas, como na planilha; no máximo 6 meses)
+    dias = {str(k)[:10]: n for k, n in ag.get("dia", {}).items() if k}
+    serie = []
+    if dias:
+        d = datetime.strptime(min(dias), "%Y-%m-%d").date()
+        fim = datetime.strptime(max(dias), "%Y-%m-%d").date()
+        if (fim - d).days > 180:
+            d = fim - timedelta(days=180)
+        while d <= fim:
+            serie.append((d.strftime("%d/%m"), dias.get(d.isoformat(), 0)))
+            d += timedelta(days=1)
+
+    faixas = {}
+    for idade_, n in pares("idade"):
+        k = faixa_etaria(int(idade_) if idade_ not in (None, "") else None)
+        faixas[k] = faixas.get(k, 0) + n
+
+    # vagas preenchidas por curso (✅ quando matriculados >= vagas)
+    vagas = vagas_por_curso(pr, turmas)
+    mtr_curso = ag.get("mtr_curso", {})
+    vagas_tab = []
+    for curso in sorted(set(vagas) | set(mtr_curso)):
+        v, m = vagas.get(curso, 0), mtr_curso.get(curso, 0)
+        vagas_tab.append({"curso": curso, "vagas": v, "mtr": m, "ok": bool(v) and m >= v,
+                          "pct": min(100, round(m * 100 / v)) if v else 0})
+    return {
+        "kpis": [("Leads de Hoje", res["hoje"]), ("Total de leads", res["total"]),
+                 ("Mrt em Sistema", res["mtr"]), ("Alunos em Turma", res["em_turma"])],
+        "por_dia": serie,
+        "max_dia": max([v for _, v in serie] or [1]) or 1,
+        "turmas": _pizza(ordenar(pares("alocada"), top=9, vazio="Sem turma")),
+        "cursos": ordenar(pares("curso"), top=15),
+        "locais": _pizza(ordenar(pares("local"), top=9)),
+        "sexo": _pizza(ordenar(pares("genero"))),
+        "barras": [
+            ("Por faixa etária", sorted(faixas.items(), key=lambda kv: ORDEM_FAIXAS.index(kv[0]))),
+            ("Por bairro", ordenar(pares("bairro"), top=10, normalizar=lambda b_: (b_ or "").title())),
+            ("Como conheceu", ordenar(pares("como"), top=10)),
+            ("OBS", ordenar(pares("obs"), top=12, vazio="(sem OBS)")),
+        ],
+        "vagas": vagas_tab,
+    }
+
+
+def montar_conferencias(pr, f, turmas):
+    base = base_leads(pr, f).order_by(None)
+    res = resumo_matriculas(base)
+    meta = pr.meta_matriculas or 0
+    ag = _agregados_unicos(base)
+    u = q_unicos(base)
+    # cursos / turmas ofertadas / locais (como as colunas O:Q da planilha)
+    combos = (u.with_entities(Inscricao.curso, Inscricao.turma, Inscricao.local, func.count(Inscricao.id),
+                              func.sum(case((Inscricao.mtr.is_(True), 1), else_=0)))
+              .group_by(Inscricao.curso, Inscricao.turma, Inscricao.local)
+              .order_by(Inscricao.curso, Inscricao.turma).all())
+    vagas = vagas_por_curso(pr, turmas)
+    mtr_curso = ag.get("mtr_curso", {})
+    meta_leads = round(meta * 1.2) if meta else 0
+    return {
+        "res": res, "meta": meta, "meta_leads": meta_leads,
+        "pct_meta": min(100, round(res["mtr"] * 100 / meta)) if meta else 0,
+        "pct_meta_leads": min(100, round(res["total"] * 100 / meta_leads)) if meta_leads else 0,
+        "alocadas": ordenar(ag.get("alocada", {}).items(), vazio="Sem turma"),
+        "combos": [{"curso": c, "turma": t, "local": l, "n": n, "mtr": int(m or 0)} for c, t, l, n, m in combos],
+        "vagas": [{"curso": c, "vagas": vagas.get(c, 0), "mtr": mtr_curso.get(c, 0),
+                   "manual": c in pr.vagas_cursos} for c in sorted(set(vagas) | set(mtr_curso))],
+        "obs": ordenar(ag.get("obs", {}).items(), vazio="(sem OBS)"),
+    }
+
+
+def turmas_alocadas_existentes(pr):
+    ids_fichas = db.session.query(Ficha.id).filter(Ficha.projeto_id == pr.id)
+    return sorted({t for (t,) in db.session.query(Inscricao.turma_alocada)
+                   .filter(Inscricao.ficha_id.in_(ids_fichas), Inscricao.turma_alocada.isnot(None),
+                           Inscricao.turma_alocada != "").distinct()} | {"bolsa"})
+
+
+def render_leads(pr, comp=None):
+    """comp = Compartilhamento quando o acesso é por link (sem login)."""
+    aba = request.args.get("aba", "inscricoes")
+    if aba not in dict(ABAS_LEADS):
+        aba = "inscricoes"
+    f = filtros_leads()
+    base = base_leads(pr, f)
+    turmas = turmas_do_projeto(pr)
+    fichas = fichas_aprovadas(pr).order_by(Ficha.nome_projeto).all()
+    ids_fichas = db.session.query(Ficha.id).filter(Ficha.projeto_id == pr.id)
+
+    def distintos(col):
+        return sorted({c for (c,) in db.session.query(col).filter(Inscricao.ficha_id.in_(ids_fichas)).distinct() if c})
+
+    cursos = sorted({t["curso"] for t in turmas.values()} | set(distintos(Inscricao.curso)))
+    if comp:
+        link_leads = lambda **kw: url_for("leads_compartilhado", token=comp.token, **kw)
+        link_csv = lambda **kw: url_for("leads_compartilhado_csv", token=comp.token, **kw)
+        link_lead = lambda iid: url_for("atualizar_lead_compartilhado", token=comp.token, iid=iid)
+        pode_editar = comp.permissao == "editar"
+    else:
+        link_leads = lambda **kw: url_for("controle_leads", pid=pr.id, **kw)
+        link_csv = lambda **kw: url_for("exportar_leads_csv", pid=pr.id, **kw)
+        link_lead = lambda iid: url_for("atualizar_lead", pid=pr.id, iid=iid)
+        pode_editar = True
+    ctx = dict(pr=pr, aba=aba, abas=ABAS_LEADS, f=f, fichas=fichas, cursos=cursos,
+               locais=distintos(Inscricao.local), alocadas=turmas_alocadas_existentes(pr), obs_opcoes=OBS_OPCOES,
+               turmas=sorted(turmas.items(), key=lambda kv: kv[1]["turma"]),
+               total=base.order_by(None).count(), filtros_ativos=any(f.values()), comp=comp,
+               link_leads=link_leads, link_csv=link_csv, link_lead=link_lead, pode_editar=pode_editar,
+               pag=None, base_template="base_externo.html" if comp else "base.html")
+    if aba == "inscricoes":
+        ctx["leads"], ctx["pag"] = paginar(query_leads(pr, f))
+    elif aba == "filtradas":
+        ctx["leads"], ctx["pag"] = paginar(ordem_planilha(q_unicos(base)))
+    elif aba == "matriculas":
+        ctx["leads"], ctx["pag"] = paginar(ordem_planilha(q_unicos(base)))
+        ctx["res"] = resumo_matriculas(base.order_by(None))
+    elif aba == "conferencias":
+        ctx["conf"] = montar_conferencias(pr, f, turmas)
+        linhas_, ctx["pag"] = paginar(q_erros_provaveis(base).order_by(Inscricao.cpf, Inscricao.id), por_pagina=50)
+        ctx["erros"] = rotulos_conferencia(base, linhas_)
+    elif aba == "dashboard":
+        ctx["dash"] = montar_dashboard(pr, f, turmas)
+    elif aba == "portal":
+        matriculados = q_unicos(base).filter(Inscricao.mtr.is_(True))
+        ctx["leads"], ctx["pag"] = paginar(ordem_planilha(matriculados))
+        acessos, contato, pit7, pitv = matriculados.order_by(None).with_entities(
+            func.sum(case((and_(Inscricao.ava_login.isnot(None), Inscricao.ava_login != ""), 1), else_=0)),
+            func.sum(case((Inscricao.ava_contato.is_(True), 1), else_=0)),
+            func.sum(case((Inscricao.ava_pit7.is_(True), 1), else_=0)),
+            func.sum(case((Inscricao.ava_pitv.is_(True), 1), else_=0)),
+        ).one()
+        acessos, contato, pit7, pitv = (int(x or 0) for x in (acessos, contato, pit7, pitv))
+        pct = lambda a_, b_: round(a_ * 100 / b_, 2) if b_ else 0
+        ctx["funil"] = [("Acessos ao portal", acessos, None), ("1º contato", contato, pct(contato, acessos)),
+                        ("PIT 7", pit7, pct(pit7, contato)), ("PIT V", pitv, pct(pitv, pit7))]
+    return render_template("leads.html", **ctx)
+
+
+CAMPOS_BOOL = ("em_turma", "mtr", "ava_contato", "ava_pit7", "ava_pitv")
+
+
+def salvar_lead(pr, iid):
+    insc = db.session.get(Inscricao, iid)
+    if not insc or insc.ficha.projeto_id != pr.id:
+        abort(404)
+    fm = request.form
+    if "obs" in fm:
+        v = fm.get("obs", "").strip()
+        insc.obs = v if v in OBS_OPCOES else None
+    for campo in CAMPOS_BOOL:
+        if campo in fm:
+            setattr(insc, campo, fm.get(campo) in ("1", "true", "on", "sim"))
+    if "turma_alocada" in fm:
+        insc.turma_alocada = fm.get("turma_alocada", "").strip()[:60] or None
+    for campo in ("ava_login", "ava_senha"):
+        if campo in fm:
+            setattr(insc, campo, fm.get(campo, "").strip()[:120] or None)
+            if campo == "ava_login" and insc.ava_login and not insc.ava_em:
+                insc.ava_em = agora()
+    insc.status_em = agora()
+    db.session.commit()
+    return {"ok": True}
+
+
+@app.route("/p/<int:pid>/conferencias", methods=["POST"])
+@login_required
+def salvar_conferencias(pid):
+    """Meta de matrículas e vagas por curso (aba Conferências)."""
+    pr = projeto_ou_404(pid)
+    meta = request.form.get("meta_matriculas", "").strip()
+    pr.meta_matriculas = int(meta) if meta.isdigit() else None
+    vagas = {}
+    for curso, valor in zip(request.form.getlist("vaga_curso[]"), request.form.getlist("vaga_valor[]")):
+        if curso and valor.strip().isdigit():
+            vagas[curso] = int(valor)
+    pr.vagas_cursos_json = json.dumps(vagas, ensure_ascii=False)
+    db.session.commit()
+    flash("Meta e vagas salvas.", "success")
+    return redirect(url_for("controle_leads", pid=pid, aba="conferencias"))
+
+
+@app.route("/p/<int:pid>/leads")
+@login_required
+def controle_leads(pid):
+    return render_leads(projeto_ou_404(pid))
+
+
+@app.route("/p/<int:pid>/leads/<int:iid>", methods=["POST"])
+@login_required
+def atualizar_lead(pid, iid):
+    return salvar_lead(projeto_ou_404(pid), iid)
+
+
+# ── Compartilhar o Controle de leads ─────────────────────────────────────────
+@app.route("/p/<int:pid>/compartilhar", methods=["GET", "POST"])
+@login_required
+def compartilhar_leads(pid):
+    pr = projeto_ou_404(pid)
+    if request.method == "POST":
+        acao = request.form.get("acao")
+        if acao == "criar":
+            nome = request.form.get("nome", "").strip()[:120]
+            perm = request.form.get("permissao")
+            if len(nome) < 2:
+                flash("Diga para quem é o link (ex.: Maria - coordenação).", "error")
+            else:
+                c = Compartilhamento(projeto_id=pr.id, token=secrets.token_urlsafe(18), nome=nome,
+                                     permissao="editar" if perm == "editar" else "ver", criado_por=g.user.nome)
+                db.session.add(c)
+                db.session.commit()
+                flash(f"Link criado para {nome}. Copie e envie abaixo.", "success")
+        else:
+            c = db.session.get(Compartilhamento, int(request.form.get("cid") or 0))
+            if not c or c.projeto_id != pr.id:
+                abort(404)
+            if acao == "permissao":
+                c.permissao = "editar" if request.form.get("permissao") == "editar" else "ver"
+                flash(f"{c.nome} agora {'pode editar' if c.permissao == 'editar' else 'só pode ver'}.", "success")
+            elif acao == "revogar":
+                c.ativo = False
+                flash(f"Acesso de {c.nome} revogado. O link parou de funcionar.", "success")
+            elif acao == "reativar":
+                c.ativo = True
+                flash(f"Acesso de {c.nome} reativado.", "success")
+            db.session.commit()
+        return redirect(url_for("compartilhar_leads", pid=pid))
+    comps = pr.compartilhamentos.order_by(Compartilhamento.ativo.desc(), Compartilhamento.criado_em.desc()).all()
+    links = {c.id: url_for("leads_compartilhado", token=c.token, _external=True) for c in comps}
+    return render_template("compartilhar.html", pr=pr, comps=comps, links=links)
+
+
+def compartilhamento_ou_404(token):
+    c = Compartilhamento.query.filter_by(token=token, ativo=True).first()
+    if not c:
+        abort(404)
+    return c
+
+
+@app.route("/c/<token>")
+def leads_compartilhado(token):
+    c = compartilhamento_ou_404(token)
+    c.ultimo_acesso = agora()
+    db.session.commit()
+    return render_leads(c.projeto, comp=c)
+
+
+@app.route("/c/<token>/leads/<int:iid>", methods=["POST"])
+def atualizar_lead_compartilhado(token, iid):
+    c = compartilhamento_ou_404(token)
+    if c.permissao != "editar":
+        abort(403)
+    return salvar_lead(c.projeto, iid)
+
+
+@app.route("/c/<token>/leads.csv")
+def leads_compartilhado_csv(token):
+    c = compartilhamento_ou_404(token)
+    return gerar_csv_leads(c.projeto)
+
+
+@app.route("/p/<int:pid>/leads.csv")
+@login_required
+def exportar_leads_csv(pid):
+    return gerar_csv_leads(projeto_ou_404(pid))
+
+
+def gerar_csv_leads(pr):
+    """CSV de cada aba, com as mesmas colunas da planilha. Gerado aos poucos (streaming)."""
+    aba = request.args.get("aba", "inscricoes")
+    f = filtros_leads()
+    base = base_leads(pr, f)
+    sim = lambda b_: "TRUE" if b_ else "FALSE"
+    data_ = lambda i: i.criado_em.strftime("%d/%m/%Y %H:%M:%S") if i.criado_em else ""
+    inscr = lambda i: [data_(i), i.protocolo, i.nome, i.genero, fmt_cpf(i.cpf), i.nascimento, fmt_tel(i.telefone),
+                       i.email, i.cep, i.bairro, i.local, i.curso, i.turma, i.dias_aula, i.horario,
+                       i.data_inicio, i.encerramento, i.endereco_curso, i.como_conheceu]
+    cab_inscr = ["Data Envio", "Protocolo", "Nome", "Gênero", "CPF", "Nascimento", "Whatsapp", "Email",
+                 "CEP", "Bairro", "Local do Curso", "Curso", "Turma", "Dias de Aula", "Horário",
+                 "Data de Início", "Encerramento", "Endereço do Curso", "Como Conheceu"]
+    sugestoes = None
+    if aba == "matriculas":
+        q = ordem_planilha(q_unicos(base))
+        cab = ["OBS", "DATA", "NOME", "EM TURMA", "MTR", "CPF", "GÊNERO", "CURSO", "WHATSAPP", "CEP", "EMAIL",
+               "LOCAL DO CURSO", "DATA DE INÍCIO", "HORÁRIO", "TURMA", "Dias De Aula", "NASCIMENTO"]
+        linha = lambda i, _p: [i.obs or "", data_(i), i.nome, sim(i.em_turma), sim(i.mtr), fmt_cpf(i.cpf), i.genero,
+                               i.curso, fmt_tel(i.telefone), i.cep, i.email, i.local, i.data_inicio, i.horario,
+                               i.turma_alocada or "", i.dias_aula, i.nascimento]
+    elif aba == "portal":
+        q = ordem_planilha(q_unicos(base).filter(Inscricao.mtr.is_(True)))
+        cab = ["DATA", "ALUNO", "LOGIN", "SENHA", "CURSO", "TURMA", "LOCAL", "1º CONTATO", "PIT 7", "PIT V"]
+        linha = lambda i, _p: [i.ava_em.strftime("%d/%m/%Y") if i.ava_em else "", i.nome, i.ava_login or "",
+                               i.ava_senha or "", i.curso, i.turma_alocada or "", i.local,
+                               sim(i.ava_contato), sim(i.ava_pit7), sim(i.ava_pitv)]
+    elif aba == "conferencias":
+        q = q_erros_provaveis(base).order_by(Inscricao.cpf, Inscricao.id)
+        cab = cab_inscr + ["Motivo", "OBS sugerida"]
+        sugestoes = True
+        linha = lambda i, p_: inscr(i) + ["; ".join(t[1] for t in p_), next((t[2] for t in p_ if t[2]), "")]
+    elif aba == "filtradas":
+        q = ordem_planilha(q_unicos(base))
+        cab, linha = cab_inscr, (lambda i, _p: inscr(i))
+    else:
+        q = query_leads(pr, f)
+        cab, linha = cab_inscr, (lambda i, _p: inscr(i))
+
+    def escrever(linhas_):
+        buf = io.StringIO()
+        csv.writer(buf, delimiter=";").writerows(linhas_)
+        return buf.getvalue()
+
+    def gerar():
+        yield "﻿" + escrever([cab])
+        lote = []
+        for i in q.yield_per(1000):
+            lote.append(i)
+            if len(lote) >= 1000:
+                pares = rotulos_conferencia(base, lote) if sugestoes else ((x, None) for x in lote)
+                yield escrever(linha(x, p_) for x, p_ in pares)
+                lote = []
+        if lote:
+            pares = rotulos_conferencia(base, lote) if sugestoes else ((x, None) for x in lote)
+            yield escrever(linha(x, p_) for x, p_ in pares)
+
+    nome = f"{slugify(pr.nome)}-{aba}-{datetime.now(TZ):%Y%m%d}.csv"
+    return Response(stream_with_context(gerar()), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{nome}"'})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ROTAS — LOGOS
+# ══════════════════════════════════════════════════════════════════════════════
+@app.route("/logo/<int:fid>/<int:n>")
+def logo(fid, n):
+    ficha = db.session.get(Ficha, fid)
+    if not ficha or n not in (1, 2):
+        abort(404)
+    dados = getattr(ficha, f"logo{n}")
+    if not dados:
+        abort(404)
+    resp = Response(dados, mimetype=getattr(ficha, f"logo{n}_mime") or "image/png")
+    resp.headers["Cache-Control"] = "public, max-age=300"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    return resp
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ROTAS — FICHA PÚBLICA (gerada automaticamente)
+# ══════════════════════════════════════════════════════════════════════════════
+PROGRESSO = {"inicio": 5, "dados": 35, "escolher": 65, "revisao": 90}
+
+
+def _wkey(slug):
+    return f"wiz:{slug}"
+
+
+def render_ficha(ficha, etapa, form=None, erro=None):
+    opcoes = montar_opcoes(ficha)
+    if not ficha.inscricoes_abertas or not opcoes:
+        etapa = "fechada"
+    bens = linhas(ficha.beneficios)
+    return render_template(
+        "ficha.html", ficha=ficha, pal=montar_paleta(ficha.cor), etapa=etapa,
+        progresso=PROGRESSO.get(etapa, 5), form=form or {}, erro=erro,
+        opcoes=opcoes, grupos=agrupar_por_curso(opcoes), generos=GENEROS,
+        como_conheceu_opcoes=COMO_CONHECEU_OPCOES,
+        badges=[(BADGE_EMOJIS[i % len(BADGE_EMOJIS)], b) for i, b in enumerate(bens[:3])],
+        beneficios_texto=" • ".join(bens),
+    )
+
+
+@app.route("/f/<slug>")
+def ficha_publica(slug):
+    ficha = Ficha.query.filter_by(slug=slug).first_or_404()
+    if ficha.pendente and not g.user:   # quem tem login vê a prévia para revisar
+        abort(404)
+    session.pop(_wkey(slug), None)
+    return render_ficha(ficha, "inicio")
+
+
+@app.route("/f/<slug>/inscricao", methods=["GET", "POST"])
+def ficha_inscricao(slug):
+    ficha = Ficha.query.filter_by(slug=slug).first_or_404()
+    if request.method == "GET" or not ficha.inscricoes_abertas or ficha.pendente:
+        return redirect(url_for("ficha_publica", slug=slug))
+
+    chave = _wkey(slug)
+    etapa = request.form.get("etapa", "inicio")
+    fd = dict(session.get(chave, {}))
+
+    # ── VOLTAR ──────────────────────────────────────────────
+    if request.form.get("voltar"):
+        anterior = {"dados": "inicio", "escolher": "dados", "revisao": "escolher"}.get(etapa, "inicio")
+        return render_ficha(ficha, anterior, fd)
+
+    # ── INÍCIO (turma escolhida no accordion) ───────────────
+    if etapa == "inicio":
+        op = opcao_por_id(ficha, request.form.get("opcao_id_inicio", "").strip())
+        if op and not op["esgotada"]:
+            preencher_turma(fd, op)
+        session[chave] = fd
+        return render_ficha(ficha, "dados", fd)
+
+    # ── DADOS PESSOAIS ──────────────────────────────────────
+    if etapa == "dados":
+        for campo in ("nome", "cpf", "telefone", "nascimento", "email", "cep", "bairro", "genero"):
+            fd[campo] = request.form.get(campo, "").strip()
+        erros = validar_dados_pessoais(fd, ficha)
+        fd["dados_ok"] = not erros
+        session[chave] = fd
+        if erros:
+            return render_ficha(ficha, "dados", fd, " | ".join(erros))
+        return render_ficha(ficha, "escolher", fd)
+
+    # ── ESCOLHER TURMA ──────────────────────────────────────
+    if etapa == "escolher":
+        op = opcao_por_id(ficha, request.form.get("opcao_id", "").strip())
+        if not op:
+            return render_ficha(ficha, "escolher", fd, "Selecione uma turma.")
+        if op["esgotada"]:
+            return render_ficha(ficha, "escolher", fd, "Essa turma está com as vagas esgotadas. Escolha outra.")
+        preencher_turma(fd, op)
+        session[chave] = fd
+        return render_ficha(ficha, "revisao", fd)
+
+    # ── REVISÃO / CONFIRMAR ─────────────────────────────────
+    if etapa == "revisao":
+        fd["como_conheceu"] = request.form.get("como_conheceu_tmp", "").strip()
+        if fd["como_conheceu"] not in COMO_CONHECEU_OPCOES:
+            fd["como_conheceu"] = ""
+        session[chave] = fd
+        erros = validar_dados_pessoais(fd, ficha)
+        if erros:
+            return render_ficha(ficha, "dados", fd, " | ".join(erros))
+        op = opcao_por_id(ficha, fd.get("opcao_id"))
+        if not op:
+            return render_ficha(ficha, "escolher", fd, "Essa turma não está mais disponível. Escolha outra.")
+        if op["esgotada"]:
+            return render_ficha(ficha, "escolher", fd, "As vagas dessa turma acabaram de esgotar. Escolha outra.")
+        preencher_turma(fd, op)
+        if request.form.get("confirma_termos_tmp") != "sim":
+            return render_ficha(ficha, "revisao", fd, "Marque a caixa de confirmação para finalizar.")
+
+        cpf = re.sub(r"\D", "", fd.get("cpf", ""))
+        if Inscricao.query.filter_by(ficha_id=ficha.id, turma_uid=op["id"], cpf=cpf).first():
+            return render_ficha(ficha, "revisao", fd, "Este CPF já está inscrito nesta turma.")
+
+        momento = datetime.now(TZ)
+        protocolo = momento.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6].upper()
+        insc = Inscricao(
+            ficha_id=ficha.id, turma_uid=op["id"], protocolo=protocolo,
+            nome=fd["nome"], genero=fd["genero"], cpf=cpf, nascimento=fd["nascimento"],
+            telefone=re.sub(r"\D", "", fd["telefone"]), email=fd["email"], cep=fd["cep"],
+            bairro=fd["bairro"], curso=op["curso"], local=op["local"], turma=op["turma"],
+            dias_aula=op["dias_aula"], horario=op["horario"], data_inicio=op["data_inicio"],
+            encerramento=op["encerramento"], endereco_curso=op["endereco_curso"],
+            como_conheceu=fd["como_conheceu"], criado_em=momento.replace(tzinfo=None),
+        )
+        db.session.add(insc)
+        db.session.commit()
+        if ficha.planilha_id:
+            agendar_envio_planilha(insc.id)
+
+        session.pop(chave, None)
+        session[f"conf:{slug}"] = {
+            "protocolo": protocolo, "nome": insc.nome, "curso": insc.curso,
+            "local": insc.local, "turma": insc.turma, "dias_aula": insc.dias_aula,
+            "horario": insc.horario, "data_inicio": insc.data_inicio,
+            "encerramento": insc.encerramento, "endereco_curso": insc.endereco_curso,
+        }
+        return redirect(url_for("ficha_confirmacao", slug=slug))
+
+    return redirect(url_for("ficha_publica", slug=slug))
+
+
+@app.route("/f/<slug>/confirmacao")
+def ficha_confirmacao(slug):
+    ficha = Ficha.query.filter_by(slug=slug).first_or_404()
+    conf = session.get(f"conf:{slug}")
+    if not conf:
+        return redirect(url_for("ficha_publica", slug=slug))
+    link = url_for("ficha_publica", slug=slug, _external=True)
+    msg = f"Acabei de me inscrever em uma oportunidade de qualificação profissional. Confira aqui: {link}"
+    return render_template("ficha_confirmacao.html", ficha=ficha, pal=montar_paleta(ficha.cor),
+                           conf=conf, whatsapp_url=f"https://wa.me/?text={quote(msg)}",
+                           passos=linhas(ficha.proximos_passos))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ERROS
+# ══════════════════════════════════════════════════════════════════════════════
+@app.errorhandler(400)
+def erro_400(_e):
+    return render_template("erro.html", titulo="Sessão expirada",
+                           mensagem="Recarregue a página e tente novamente."), 400
+
+
+@app.errorhandler(403)
+def erro_403(_e):
+    return render_template("erro.html", titulo="Sem permissão",
+                           mensagem="Este link é só para visualizar."), 403
+
+
+@app.errorhandler(404)
+def erro_404(_e):
+    return render_template("erro.html", titulo="Página não encontrada",
+                           mensagem="Confira se o link está correto."), 404
+
+
+@app.errorhandler(413)
+def erro_413(_e):
+    return render_template("erro.html", titulo="Arquivo grande demais",
+                           mensagem=f"Os logos devem ter no máximo {MAX_LOGO_MB}MB cada. "
+                                    "Volte e escolha arquivos menores."), 413
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)),
+            debug=os.environ.get("FLASK_DEBUG") == "1")
