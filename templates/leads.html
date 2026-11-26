@@ -296,90 +296,105 @@
 
 <!-- ═══ DASHBOARD ═══ -->
 {% elif aba == 'dashboard' %}
-{% macro grafico_rosca(titulo, itens, rotulo_centro='') %}
-<div class="form-card dash-card">
-    <div class="dash-titulo centro">{{ titulo }}</div>
+{% macro pct_br(v) %}{{ ('%.1f'|format(v)).replace('.', ',') }}%{% endmacro %}
+{% macro grafico_pizza(titulo, itens, espessura=34, cheia=False) %}
+<div class="dm-card">
+    <div class="dm-titulo">{{ titulo }}</div>
     {% if itens %}
-    <div class="rosca-wrap">
-        <svg viewBox="-100 -100 200 200" class="rosca" role="img" aria-label="{{ titulo }}">
-            {% for fz in rosca(itens) %}<path d="{{ fz.d }}" fill="{{ fz.cor }}" stroke="#fff" stroke-width="2" fill-rule="evenodd"><title>{{ fz.nome }}: {{ fz.v|milhar }} ({{ fz.pct }}%)</title></path>{% endfor %}
-            <text x="0" y="6" text-anchor="middle" class="rosca-centro">{{ itens|sum(attribute=1)|milhar }}</text>
+    <div class="dm-pizza">
+        <svg viewBox="-100 -100 200 200" class="dm-rosca" role="img" aria-label="{{ titulo }}">
+            {% for fz in rosca(itens, 92, 92 if cheia else espessura) %}<path d="{{ fz.d }}" fill="{{ fz.cor }}" stroke="#fff" stroke-width="1.5" fill-rule="evenodd"><title>{{ fz.nome }}: {{ fz.v|milhar }} ({{ pct_br(fz.pct) }})</title></path>{% endfor %}
+            {% if not cheia %}<text x="0" y="7" text-anchor="middle" class="dm-rosca-centro">{{ itens|sum(attribute=1)|milhar }}</text>{% endif %}
         </svg>
-        <ul class="legenda">
-            {% for fz in rosca(itens) %}<li><span class="leg-cor" style="background:{{ fz.cor }}"></span><span class="leg-nome">{{ fz.nome }}</span><span class="leg-num">{{ fz.v|milhar }} · {{ fz.pct }}%</span></li>{% endfor %}
+        <ul class="dm-legenda">
+            {% for fz in rosca(itens) %}<li><span class="leg-cor" style="background:{{ fz.cor }}"></span><span class="dm-leg-nome">{{ fz.nome }}</span><span class="dm-leg-pct">{{ fz.v|milhar }} · {{ pct_br(fz.pct) }}</span></li>{% endfor %}
         </ul>
     </div>
     {% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
 </div>
 {% endmacro %}
 
-<div class="kpis kpis-4 dash-kpis">
-    {% for nome, valor in dash.kpis %}
-    <div class="kpi kpi-ouro {{ 'kpi-preto' if loop.index == 2 }}"><div class="kpi-nome">{{ nome }}</div><div class="kpi-valor">{{ valor|milhar }}</div></div>
-    {% endfor %}
-</div>
+<div class="dm">
+    <div class="dm-faixa">DASHBOARD ACOMPANHAMENTO ( {{ pr.nome }} )</div>
 
-<div class="dash-grid">
-    <div class="form-card dash-card full">
-        <div class="dash-titulo centro">INSCRIÇÕES POR DATA</div>
-        {% if dash.por_dia %}
-        {% set n = dash.por_dia|length %}{% set W = [n * 26 + 50, 760]|max %}{% set H = 180 %}{% set mx = dash.max_dia %}
-        {% set larg = (W - 50) / n %}
-        <div style="overflow-x:auto;" class="rolar-fim">
-        <svg viewBox="0 0 {{ W }} {{ H + 58 }}" class="linha-svg" style="min-width:{{ W }}px;" role="img" aria-label="Inscrições por data">
-            {% for g_ in [0, 0.5, 1] %}
-            <line x1="34" x2="{{ W - 6 }}" y1="{{ 14 + (1 - g_) * H }}" y2="{{ 14 + (1 - g_) * H }}" class="grade"/>
-            <text x="28" y="{{ 18 + (1 - g_) * H }}" class="eixo" text-anchor="end">{{ (mx * g_)|round|int }}</text>
+    <div class="dm-grade">
+        <!-- linha 1: números + cursos -->
+        <div class="dm-kpis">
+            {% for nome, valor in dash.kpis %}
+            <div class="dm-card dm-kpi"><div class="dm-kpi-nome">{{ nome }}</div><div class="dm-kpi-valor">{{ valor|milhar }}</div></div>
             {% endfor %}
-            {% for d, v in dash.por_dia %}
-            {% set x = 40 + loop.index0 * larg %}{% set h = (v / mx) * H %}
-            <g class="ponto"><rect x="{{ x }}" y="{{ 14 + H - h }}" width="{{ [larg - 4, 3]|max }}" height="{{ [h, 0]|max }}" rx="3" class="barra-ouro"/>
-                <title>{{ d }}: {{ v }} inscriç{{ 'ões' if v != 1 else 'ão' }}</title></g>
-            {% if v and larg >= 18 %}<text x="{{ x + (larg - 4) / 2 }}" y="{{ 10 + H - h }}" class="valor-barra" text-anchor="middle">{{ v }}</text>{% endif %}
-            {% if larg >= 18 or loop.index0 % ((18 // larg)|int + 1) == 0 %}
-            <text transform="translate({{ x + (larg - 4) / 2 + 3 }},{{ H + 22 }}) rotate(-90)" class="eixo" text-anchor="end">{{ d }}</text>{% endif %}
-            {% endfor %}
-        </svg>
         </div>
-        {% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
+        <div class="dm-card">
+            <div class="dm-titulo">CURSOS ESCOLHIDOS</div>
+            {% if dash.cursos %}{% set mx = dash.cursos[0][1] %}
+            <div class="dm-barras-h">
+            {% for nome, v in dash.cursos %}
+                <div class="dm-bh" title="{{ nome }}: {{ v }}"><span class="dm-bh-nome">{{ nome }}</span>
+                    <span class="dm-bh-trilho"><span class="dm-bh-barra" style="width:{{ [(v * 100 / mx), 0.6]|max|round(1) }}%"></span><span class="dm-bh-num">{{ v|milhar }}</span></span></div>
+            {% endfor %}
+            </div>
+            {% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
+        </div>
+
+        <!-- linha 2: por data + turmas -->
+        <div class="dm-card">
+            <div class="dm-titulo">INSCRIÇÕES POR DATA</div>
+            {% if dash.por_dia %}
+            {% set n = dash.por_dia|length %}{% set W = [n * 22 + 46, 640]|max %}{% set H = 170 %}{% set mx = dash.max_dia %}
+            {% set larg = (W - 46) / n %}
+            <div style="overflow-x:auto;" class="rolar-fim">
+            <svg viewBox="0 0 {{ W }} {{ H + 62 }}" style="min-width:{{ W }}px;width:100%;" role="img" aria-label="Inscrições por data">
+                <defs><linearGradient id="ouro" x1="0" x2="1"><stop offset="0" stop-color="#e2b714"/><stop offset=".55" stop-color="#c79a00"/><stop offset="1" stop-color="#8f6d00"/></linearGradient></defs>
+                {% for g_ in [0, 0.25, 0.5, 0.75, 1] %}
+                <line x1="32" x2="{{ W - 4 }}" y1="{{ 14 + (1 - g_) * H }}" y2="{{ 14 + (1 - g_) * H }}" class="dm-grade-linha"/>
+                <text x="27" y="{{ 18 + (1 - g_) * H }}" class="dm-eixo" text-anchor="end">{{ (mx * g_)|round|int }}</text>
+                {% endfor %}
+                {% for d, v in dash.por_dia %}
+                {% set x = 38 + loop.index0 * larg %}{% set h = (v / mx) * H %}
+                <g><rect x="{{ x }}" y="{{ 14 + H - h }}" width="{{ [larg - 5, 3]|max }}" height="{{ [h, 0]|max }}" fill="url(#ouro)" stroke="#7a5c00" stroke-width=".6"/>
+                    <title>{{ d }}: {{ v }} inscriç{{ 'ões' if v != 1 else 'ão' }}</title></g>
+                {% if v and larg >= 14 %}<text x="{{ x + (larg - 5) / 2 }}" y="{{ 10 + H - h }}" class="dm-valor" text-anchor="middle">{{ v }}</text>{% endif %}
+                {% if larg >= 14 or loop.index0 % ((14 // larg)|int + 1) == 0 %}
+                <text transform="translate({{ x + (larg - 5) / 2 + 3 }},{{ H + 20 }}) rotate(-90)" class="dm-eixo" text-anchor="end">{{ d }}</text>{% endif %}
+                {% endfor %}
+            </svg>
+            </div>
+            {% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
+        </div>
+        {{ grafico_pizza('TURMAS ESCOLHIDAS', dash.turmas, 40) }}
+
+        <!-- linha 3: local + sexo -->
+        {{ grafico_pizza('INSCRIÇÕES POR LOCAL', dash.locais, cheia=True) }}
+        {{ grafico_pizza('SEXO', dash.sexo, 40) }}
     </div>
 
-    {{ grafico_rosca('TURMAS ESCOLHIDAS', dash.turmas) }}
-
-    <div class="form-card dash-card">
-        <div class="dash-titulo centro">CURSOS ESCOLHIDOS</div>
-        {% if dash.cursos %}{% set mx = dash.cursos[0][1] %}
-        {% for nome, v in dash.cursos %}
-        <div class="barra-linha" title="{{ nome }}: {{ v }}"><span class="bl-nome">{{ nome }}</span>
-            <span class="bl-trilho"><span class="bl-barra ouro" style="width:{{ (v * 100 / mx)|round(1) }}%"></span></span><span class="bl-valor">{{ v|milhar }}</span></div>
-        {% endfor %}{% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
+    <!-- mais detalhes -->
+    <div class="dm-sub">MAIS DETALHES</div>
+    <div class="dm-grade-3">
+        <div class="dm-card">
+            <div class="dm-titulo">VAGAS PREENCHIDAS</div>
+            <table class="dm-tabela"><thead><tr><th>Cursos</th><th>Vagas</th><th>MTR</th><th></th></tr></thead><tbody>
+            {% for v in dash.vagas %}
+            <tr><td>{{ v.curso }}</td><td>{{ v.vagas|milhar }}</td><td>{{ v.mtr|milhar }}</td><td class="centro" title="{{ v.pct }}%">{{ '✅' if v.ok else '❌' }}</td></tr>
+            {% else %}<tr><td colspan="4" class="sub">Sem cursos.</td></tr>{% endfor %}
+            </tbody></table>
+            <p class="dm-nota">Após preenchida a vaga, será sinalizado ✅</p>
+        </div>
+        {% for titulo, itens in dash.barras %}
+        <div class="dm-card">
+            <div class="dm-titulo">{{ titulo|upper }}</div>
+            {% if itens %}{% set mx = itens|map(attribute=1)|max %}
+            <div class="dm-barras-h">
+            {% for nome, v in itens %}
+                <div class="dm-bh" title="{{ nome }}: {{ v }}"><span class="dm-bh-nome {{ 'texto-erro' if titulo == 'OBS' and nome.upper().startswith('ERRO') }}">{{ nome }}</span>
+                    <span class="dm-bh-trilho"><span class="dm-bh-barra" style="width:{{ [(v * 100 / (mx or 1)), 0.6]|max|round(1) }}%"></span><span class="dm-bh-num">{{ v|milhar }}</span></span></div>
+            {% endfor %}
+            </div>
+            {% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
+        </div>
+        {% endfor %}
     </div>
-
-    {{ grafico_rosca('INSCRIÇÕES POR LOCAL', dash.locais) }}
-    {{ grafico_rosca('SEXO', dash.sexo) }}
-
-    <div class="form-card dash-card">
-        <div class="dash-titulo centro">VAGAS PREENCHIDAS</div>
-        <table><thead><tr><th>Cursos</th><th>Vagas</th><th>MTR</th><th></th></tr></thead><tbody>
-        {% for v in dash.vagas %}
-        <tr><td>{{ v.curso }}</td><td>{{ v.vagas|milhar }}</td><td>{{ v.mtr|milhar }}</td><td class="centro" title="{{ v.pct }}%">{{ '✅' if v.ok else '❌' }}</td></tr>
-        {% else %}<tr><td colspan="4" class="sub">Sem cursos.</td></tr>{% endfor %}
-        </tbody></table>
-        <p class="helper">Após preenchida a vaga, será sinalizado ✅ (MTR ≥ vagas). As vagas vêm das fichas ou da aba Conferências.</p>
-    </div>
-
-    {% for titulo, itens in dash.barras %}
-    <div class="form-card dash-card">
-        <div class="dash-titulo">{{ titulo }}</div>
-        {% if itens %}{% set mx = itens|map(attribute=1)|max %}
-        {% for nome, v in itens %}
-        <div class="barra-linha" title="{{ nome }}: {{ v }}"><span class="bl-nome {{ 'texto-erro' if titulo == 'OBS' and nome.upper().startswith('ERRO') }}">{{ nome }}</span>
-            <span class="bl-trilho"><span class="bl-barra ouro" style="width:{{ (v * 100 / (mx or 1))|round(1) }}%"></span></span><span class="bl-valor">{{ v|milhar }}</span></div>
-        {% endfor %}{% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
-    </div>
-    {% endfor %}
 </div>
-<p class="helper centro">O dashboard conta as linhas da aba Matrículas (uma por CPF + curso), igual à planilha. Os filtros do topo valem para tudo.</p>
 
 <!-- ═══ PORTAL ═══ -->
 {% elif aba == 'portal' %}
