@@ -1,0 +1,583 @@
+{% extends base_template %}
+{% block title %}Controle de leads — {{ pr.nome }}{% endblock %}
+{% block shell_class %}wide{% endblock %}
+{% block topo_direita %}{% if comp %}{{ pr.nome }} · {{ comp.nome }}{% endif %}{% endblock %}
+{% block content %}
+<div class="painel-head">
+    <div>
+        {% if not comp %}<a href="{{ url_for('projeto_home', pid=pr.id) }}" style="font-size:0.9rem;">← {{ pr.nome }}</a>{% endif %}
+        <h1>Controle de leads{% if comp %} — {{ pr.nome }}{% endif %}</h1>
+        <p>{{ total|milhar }} inscriç{{ 'ões' if total != 1 else 'ão' }} recebida{{ 's' if total != 1 }}{% if filtros_ativos %} com os filtros atuais{% endif %}</p>
+    </div>
+    <div class="actions">
+        {% if not comp %}<a class="btn ghost" href="{{ url_for('compartilhar_leads', pid=pr.id) }}">👥 Compartilhar</a>{% endif %}
+        {% if aba != 'dashboard' %}<a class="btn" href="{{ link_csv(aba=aba, **f) }}">⬇️ Baixar CSV</a>{% endif %}
+    </div>
+</div>
+
+{% if not comp %}
+<div class="link-publico-bar {{ 'ativo' if publico }}">
+    <span class="lp-titulo">🌐 Qualquer pessoa com o link pode ver</span>
+    {% if publico %}
+    <input type="text" id="link-publico" value="{{ link_publico_url }}" readonly onclick="this.select()">
+    <button type="button" class="btn small" onclick="navigator.clipboard.writeText(document.getElementById('link-publico').value).then(()=>{this.textContent='Copiado ✓'})">Copiar</button>
+    <form method="post" action="{{ url_for('alternar_link_publico', pid=pr.id) }}" class="inline"
+          onsubmit="return confirm('Desativar? Quem tem o link não vai conseguir mais ver.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="acao" value="desativar">
+        <input type="hidden" name="voltar" value="{{ request.full_path }}">
+        <button class="btn small danger" type="submit">Desativar</button>
+    </form>
+    <span class="sub">Só visualização · é o link usado no Dashboard e na Lista de leads da mensagem pronta</span>
+    {% else %}
+    <span class="sub">Desativado — só quem tem login (ou um link de compartilhamento) vê.</span>
+    <form method="post" action="{{ url_for('alternar_link_publico', pid=pr.id) }}" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="voltar" value="{{ request.full_path }}">
+        <button class="btn small" type="submit">Ativar</button>
+    </form>
+    {% endif %}
+</div>
+{% endif %}
+
+{% if comp %}
+<div class="aviso-compartilhado">🔗 Acesso compartilhado por link ·
+    {% if pode_editar %}<strong>você pode editar OBS, EM TURMA, MTR, TURMA e o Portal</strong>{% else %}<strong>somente visualização</strong>{% endif %}</div>
+{% endif %}
+
+<!-- ABAS (iguais às da planilha) -->
+<nav class="abas">
+    {% set icones = {'inscricoes':'', 'conferencias':'🔍', 'filtradas':'', 'matriculas':'👤', 'dashboard':'📊', 'portal':'📲'} %}
+    {% for chave, nome in abas %}
+    <a class="aba {{ 'ativa' if aba == chave }}" href="{{ link_leads(aba=chave, **f) }}">{{ icones[chave] }} {{ nome|upper }}</a>
+    {% endfor %}
+</nav>
+
+<!-- FILTROS -->
+<form method="get" class="form-card filtros-leads">
+    <input type="hidden" name="aba" value="{{ aba }}">
+    <select name="ficha" title="Ficha"><option value="">Todas as fichas</option>
+        {% for x in fichas %}<option value="{{ x.id }}" {{ 'selected' if f.ficha == x.id|string }}>{{ x.nome_projeto }}</option>{% endfor %}</select>
+    <select name="curso" title="Curso"><option value="">Todos os cursos</option>
+        {% for c in cursos %}<option value="{{ c }}" {{ 'selected' if f.curso == c }}>{{ c }}</option>{% endfor %}</select>
+    <select name="local" title="Local do curso"><option value="">Todos os locais</option>
+        {% for c in locais %}<option value="{{ c }}" {{ 'selected' if f.local == c }}>{{ c }}</option>{% endfor %}</select>
+    <select name="obs" title="OBS"><option value="">OBS: todas</option>
+        <option value="_erro" {{ 'selected' if f.obs == '_erro' }}>OBS com ERRO!</option>
+        <option value="_vazio" {{ 'selected' if f.obs == '_vazio' }}>Sem OBS</option>
+        {% for o in obs_opcoes %}<option value="{{ o }}" {{ 'selected' if f.obs == o }}>{{ o }}</option>{% endfor %}</select>
+    <select name="mtr" title="MTR"><option value="">MTR: todos</option>
+        <option value="sim" {{ 'selected' if f.mtr == 'sim' }}>MTR ☑</option><option value="nao" {{ 'selected' if f.mtr == 'nao' }}>MTR ☐</option></select>
+    <select name="em_turma" title="Em turma"><option value="">Em turma: todos</option>
+        <option value="sim" {{ 'selected' if f.em_turma == 'sim' }}>Em turma ☑</option><option value="nao" {{ 'selected' if f.em_turma == 'nao' }}>Em turma ☐</option></select>
+    <select name="alocada" title="Turma"><option value="">Turma: todas</option>
+        {% for t in alocadas %}<option value="{{ t }}" {{ 'selected' if f.alocada == t }}>{{ t }}</option>{% endfor %}</select>
+    <input type="text" name="bairro" value="{{ f.bairro }}" placeholder="Bairro">
+    <label class="mini-label">De <input type="date" name="de" value="{{ f.de }}"></label>
+    <label class="mini-label">Até <input type="date" name="ate" value="{{ f.ate }}"></label>
+    <input type="search" name="q" value="{{ f.q }}" placeholder="Nome, CPF, WhatsApp, e-mail ou protocolo" class="busca">
+    <button class="btn small" type="submit">Filtrar</button>
+    {% if filtros_ativos %}<a class="btn small ghost" href="{{ link_leads(aba=aba) }}">Limpar</a>{% endif %}
+</form>
+
+{# ───────── macros ───────── #}
+{% macro paginacao() %}
+{% if pag and pag.paginas > 1 %}
+<div class="paginacao">
+    <span class="sub">{{ pag.de|milhar }}–{{ pag.ate|milhar }} de {{ pag.total|milhar }}</span>
+    <div class="pag-botoes">
+        {% if pag.pag > 1 %}<a class="btn small ghost" href="{{ link_leads(aba=aba, pag=1, **f) }}">« Primeira</a>
+        <a class="btn small ghost" href="{{ link_leads(aba=aba, pag=pag.pag - 1, **f) }}">‹ Anterior</a>{% endif %}
+        <span class="pag-atual">Página {{ pag.pag }} de {{ pag.paginas }}</span>
+        {% if pag.pag < pag.paginas %}<a class="btn small ghost" href="{{ link_leads(aba=aba, pag=pag.pag + 1, **f) }}">Próxima ›</a>
+        <a class="btn small ghost" href="{{ link_leads(aba=aba, pag=pag.paginas, **f) }}">Última »</a>{% endif %}
+    </div>
+</div>
+{% endif %}
+{% endmacro %}
+
+{% macro vazio() %}
+<div class="vazio"><div class="big">📭</div><p style="color:var(--muted);">Nenhuma inscrição {{ 'com esses filtros' if filtros_ativos else 'ainda' }}.</p></div>
+{% endmacro %}
+
+{% macro sel_obs(i) %}
+<select class="obs-sel {{ 'erro' if (i.obs or '').upper().startswith('ERRO') }}" data-url="{{ link_lead(i.id) }}" data-campo="obs"
+        data-anterior="{{ i.obs or '' }}" onchange="escolherObs(this)" {{ 'disabled' if not pode_editar }}>
+    <option value=""></option>
+    {% for o in obs_opcoes %}<option value="{{ o }}" {{ 'selected' if i.obs == o }}>{{ o }}</option>{% endfor %}
+    {% if pode_editar %}<option value="__nova__" class="opt-nova">➕ Nova observação…</option>{% endif %}
+</select>
+{% endmacro %}
+
+{% macro caixa(i, campo) %}
+<input type="checkbox" class="caixa" data-url="{{ link_lead(i.id) }}" data-campo="{{ campo }}"
+       onchange="salvar(this, this.checked ? '1' : '0')" {{ 'checked' if i[campo] }} {{ 'disabled' if not pode_editar }}>
+{% endmacro %}
+
+{% macro texto(i, campo, tamanho=110, lista='') %}
+<input type="text" class="cel-input" style="width:{{ tamanho }}px" value="{{ i[campo] or '' }}" data-url="{{ link_lead(i.id) }}"
+       data-campo="{{ campo }}" onchange="salvar(this, this.value)" {% if lista %}list="{{ lista }}"{% endif %} {{ 'readonly' if not pode_editar }}>
+{% endmacro %}
+
+{% macro cel(i, campo, exibir, classe='') %}<td class="{{ classe }}{{ ' cel-edit' if pode_editar }}" {% if pode_editar %}data-campo="{{ campo }}" data-valor="{{ i[campo] or '' }}" data-url="{{ link_lead(i.id) }}"{% endif %}>{{ exibir }}</td>{% endmacro %}
+
+{% macro tabela_inscricoes(leads) %}
+{% if not leads %}{{ vazio() }}{% else %}
+{{ paginacao() }}
+<div class="tabela-wrap"><table class="tabela-leads tabela-navegavel">
+    <thead><tr><th>Data Envio</th><th>Protocolo</th><th>Nome</th><th>Gênero</th><th>CPF</th><th>Nascimento</th>
+        <th>Whatsapp</th><th>Email</th><th>CEP</th><th>Bairro</th><th>Local do Curso</th><th>Curso</th>
+        <th>Turma</th><th>Dias de Aula</th><th>Horário</th><th>Data de Início</th><th>Encerramento</th>
+        <th>Endereço do Curso</th><th>Como Conheceu</th></tr></thead>
+    <tbody>
+    {% for i in leads %}
+    <tr><td class="nw">{{ i.criado_em|dt }}</td><td class="nw sub">{{ i.protocolo }}</td>
+        {{ cel(i, 'nome', i.nome, 'nw negrito') }}{{ cel(i, 'genero', i.genero) }}{{ cel(i, 'cpf', i.cpf|fmt_cpf, 'nw') }}
+        {{ cel(i, 'nascimento', i.nascimento, 'nw') }}{{ cel(i, 'telefone', i.telefone|fmt_tel, 'nw') }}{{ cel(i, 'email', i.email) }}
+        {{ cel(i, 'cep', i.cep, 'nw') }}{{ cel(i, 'bairro', i.bairro) }}
+        <td>{{ i.local }}</td><td>{{ i.curso }}</td><td>{{ i.turma }}</td><td>{{ i.dias_aula }}</td><td class="nw">{{ i.horario }}</td>
+        <td class="nw">{{ i.data_inicio }}</td><td class="nw">{{ i.encerramento }}</td><td class="sub">{{ i.endereco_curso }}</td>
+        {{ cel(i, 'como_conheceu', i.como_conheceu) }}</tr>
+    {% endfor %}
+    </tbody>
+</table></div>
+{{ paginacao() }}
+{% endif %}
+{% endmacro %}
+
+
+<!-- ═══ INSCRIÇÕES ═══ -->
+{% if aba == 'inscricoes' %}
+<div class="form-card tabela-card">
+    <p class="card-desc tabela-desc">Todas as inscrições recebidas pela ficha, incluindo as repetidas. Mais recentes primeiro.</p>
+    {{ tabela_inscricoes(leads) }}
+</div>
+
+<!-- ═══ INSCRIÇÕES - FILTRADAS ═══ -->
+{% elif aba == 'filtradas' %}
+<div class="form-card tabela-card">
+    <p class="card-desc tabela-desc">Uma linha por <strong>CPF + Curso</strong>: quando a pessoa se inscreve mais de uma vez no mesmo curso, fica só a <strong>primeira</strong> inscrição. {{ pag.total|milhar if pag else 0 }} linha{{ 's' if not pag or pag.total != 1 }}.</p>
+    {{ tabela_inscricoes(leads) }}
+</div>
+
+<!-- ═══ MATRÍCULAS ═══ -->
+{% elif aba == 'matriculas' %}
+<div class="kpis kpis-4">
+    <div class="kpi"><div class="kpi-nome">Total de leads</div><div class="kpi-valor">{{ res.total|milhar }}</div></div>
+    <div class="kpi"><div class="kpi-nome">MTR (matriculados)</div><div class="kpi-valor">{{ res.mtr|milhar }}</div></div>
+    <div class="kpi"><div class="kpi-nome">Em turma</div><div class="kpi-valor">{{ res.em_turma|milhar }}</div></div>
+    <div class="kpi"><div class="kpi-nome">Leads de hoje</div><div class="kpi-valor">{{ res.hoje|milhar }}</div></div>
+</div>
+<div class="form-card tabela-card">
+
+    {% if not leads %}{{ vazio() }}{% else %}
+    {{ paginacao() }}
+    <div class="tabela-wrap"><table class="tabela-leads tabela-matriculas tabela-navegavel">
+        <thead><tr><th>OBS</th><th>DATA</th><th>NOME</th><th>EM TURMA</th><th>MTR</th><th>CPF</th><th>GÊNERO</th><th>CURSO</th>
+            <th>WHATSAPP</th><th>CEP</th><th>EMAIL</th><th>LOCAL DO CURSO</th><th>DATA DE INÍCIO</th><th>HORÁRIO</th>
+            <th>TURMA</th><th>Dias De Aula</th><th>NASCIMENTO</th></tr></thead>
+        <tbody>
+        {% for i in leads %}
+        <tr class="{{ 'linha-erro' if (i.obs or '').upper().startswith('ERRO') }}">
+            <td>{{ sel_obs(i) }}</td><td class="nw">{{ i.criado_em.strftime('%d/%m/%Y') if i.criado_em }}</td>
+            <td class="nw"><strong>{{ i.nome }}</strong></td>
+            <td class="centro">{{ caixa(i, 'em_turma') }}</td><td class="centro">{{ caixa(i, 'mtr') }}</td>
+            <td class="nw">{{ i.cpf|fmt_cpf }}</td><td>{{ i.genero }}</td><td>{{ i.curso }}</td>
+            <td class="nw"><a href="https://wa.me/55{{ i.telefone }}" target="_blank" rel="noopener">{{ i.telefone|fmt_tel }}</a></td>
+            <td class="nw">{{ i.cep }}</td><td>{{ i.email }}</td><td>{{ i.local }}</td><td class="nw">{{ i.data_inicio }}</td>
+            <td class="nw">{{ i.horario }}</td><td class="nw">{{ i.turma }}</td>
+            <td>{{ i.dias_aula }}</td><td class="nw">{{ i.nascimento }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table></div>
+    {{ paginacao() }}
+    {% endif %}
+</div>
+
+<!-- ═══ CONFERÊNCIAS ═══ -->
+{% elif aba == 'conferencias' %}
+<div class="kpis kpis-4">
+    <div class="kpi"><div class="kpi-nome">Total de leads</div><div class="kpi-valor">{{ conf.res.total|milhar }}</div></div>
+    <div class="kpi"><div class="kpi-nome">Matrículas feitas</div><div class="kpi-valor">{{ conf.res.mtr|milhar }}</div></div>
+    <div class="kpi"><div class="kpi-nome">Alunos em turma</div><div class="kpi-valor">{{ conf.res.em_turma|milhar }}</div></div>
+    <div class="kpi"><div class="kpi-nome">Matrículas de hoje</div><div class="kpi-valor">{{ conf.res.hoje|milhar }}</div></div>
+</div>
+
+<div class="dash-grid">
+    <div class="form-card dash-card">
+        <div class="dash-titulo">🎯 Meta</div>
+        {% if not comp %}
+        <form method="post" action="{{ url_for('salvar_conferencias', pid=pr.id) }}" class="meta-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label class="mini-label">Meta de matrículas
+                <input type="number" min="0" name="meta_matriculas" value="{{ conf.meta or '' }}" style="width:110px;"></label>
+            {% for v in conf.vagas %}<input type="hidden" name="vaga_curso[]" value="{{ v.curso }}"><input type="hidden" name="vaga_valor[]" value="{{ v.vagas if v.manual else '' }}">{% endfor %}
+            <button class="btn small" type="submit">Salvar</button>
+        </form>
+        {% endif %}
+        {% if conf.meta %}
+        <div class="barra-linha"><span class="bl-nome">Matrículas {{ conf.res.mtr|milhar }} / {{ conf.meta|milhar }}</span>
+            <span class="bl-trilho"><span class="bl-barra" style="width:{{ conf.pct_meta }}%"></span></span><span class="bl-valor">{{ conf.pct_meta }}%</span></div>
+        <div class="barra-linha"><span class="bl-nome">Leads {{ conf.res.total|milhar }} / {{ conf.meta_leads|milhar }}</span>
+            <span class="bl-trilho"><span class="bl-barra" style="width:{{ conf.pct_meta_leads }}%"></span></span><span class="bl-valor">{{ conf.pct_meta_leads }}%</span></div>
+        <p class="helper">Meta de leads = meta de matrículas + 20%, como na planilha.</p>
+        {% else %}<p class="helper">Defina a meta de matrículas. A meta de leads é calculada sozinha (+20%).</p>{% endif %}
+    </div>
+
+    <div class="form-card dash-card">
+        <div class="dash-titulo">Vagas por curso</div>
+        <form method="post" action="{{ url_for('salvar_conferencias', pid=pr.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="meta_matriculas" value="{{ conf.meta or '' }}">
+            <table><thead><tr><th>Curso</th><th>Vagas</th><th>MTR</th><th></th></tr></thead><tbody>
+            {% for v in conf.vagas %}
+            <tr><td>{{ v.curso }}</td>
+                <td><input type="hidden" name="vaga_curso[]" value="{{ v.curso }}">
+                    <input type="number" min="0" name="vaga_valor[]" value="{{ v.vagas if v.manual else '' }}" placeholder="{{ v.vagas }}"
+                           style="width:80px;padding:6px 8px;font-size:0.85rem;" {{ 'disabled' if comp }}></td>
+                <td>{{ v.mtr|milhar }}</td><td>{{ '✅' if v.vagas and v.mtr >= v.vagas else '❌' }}</td></tr>
+            {% else %}<tr><td colspan="4" class="sub">Sem cursos ainda.</td></tr>{% endfor %}
+            </tbody></table>
+            {% if not comp and conf.vagas %}<p class="helper">Em branco = soma das vagas das turmas nas fichas (o número cinza). Digite para trocar.</p>
+            <button class="btn small" type="submit">Salvar vagas</button>{% endif %}
+        </form>
+    </div>
+
+    <div class="form-card dash-card">
+        <div class="dash-titulo">Todas as turmas</div>
+        {% for nome, n in conf.alocadas %}
+        <div class="barra-linha"><span class="bl-nome">{{ nome }}</span>
+            <span class="bl-trilho"><span class="bl-barra" style="width:{{ (n * 100 / conf.alocadas[0][1])|round(1) }}%"></span></span><span class="bl-valor">{{ n|milhar }}</span></div>
+        {% else %}<p class="sub">Nenhuma turma definida na aba Matrículas.</p>{% endfor %}
+    </div>
+
+    <div class="form-card dash-card">
+        <div class="dash-titulo">OBS</div>
+        {% for nome, n in conf.obs %}
+        <div class="barra-linha"><span class="bl-nome {{ 'texto-erro' if nome.upper().startswith('ERRO') }}">{{ nome }}</span>
+            <span class="bl-trilho"><span class="bl-barra" style="width:{{ (n * 100 / conf.obs[0][1])|round(1) }}%"></span></span><span class="bl-valor">{{ n|milhar }}</span></div>
+        {% endfor %}
+    </div>
+
+    <div class="form-card dash-card full">
+        <div class="dash-titulo">Cursos · turmas · locais</div>
+        <div class="tabela-wrap" style="max-height:360px;"><table>
+            <thead><tr><th>Curso</th><th>Turma</th><th>Local</th><th>Leads</th><th>MTR</th></tr></thead><tbody>
+            {% for c in conf.combos %}<tr><td>{{ c.curso }}</td><td>{{ c.turma }}</td><td>{{ c.local }}</td><td>{{ c.n|milhar }}</td><td>{{ c.mtr|milhar }}</td></tr>
+            {% else %}<tr><td colspan="5" class="sub">Sem inscrições.</td></tr>{% endfor %}
+            </tbody></table></div>
+    </div>
+</div>
+
+<div class="form-card tabela-card">
+    <div class="dash-titulo" style="margin:6px 10px 2px;">🔍 Possíveis erros para marcar na OBS</div>
+    <p class="card-desc tabela-desc">Linhas da aba Matrículas ainda sem OBS que parecem ter problema: mesma pessoa repetida no curso, WhatsApp de outro CPF, e-mail falso ou menor de 18. A coluna “Sugestão” indica a OBS mais provável.</p>
+    {% if not erros %}
+    <div class="vazio"><div class="big">✅</div><p style="color:var(--muted);">Nada para conferir.</p></div>
+    {% else %}
+    {{ paginacao() }}
+    <div class="tabela-wrap"><table class="tabela-leads">
+        <thead><tr><th>Motivo</th><th>Sugestão</th><th>OBS</th><th>Nome</th><th>CPF</th><th>Whatsapp</th><th>Email</th><th>Nascimento</th><th>Curso</th><th>Data</th></tr></thead>
+        <tbody>
+        {% for i, probs in erros %}
+        <tr>
+            <td>{% for tipo, txt, _s in probs %}<span class="pill {{ tipo }}" style="margin:2px 0;">{{ txt }}</span><br>{% endfor %}</td>
+            <td class="nw sub">{% for _t, _x, sug in probs if sug %}{{ sug }}<br>{% endfor %}</td>
+            <td>{{ sel_obs(i) }}</td>
+            <td class="nw"><strong>{{ i.nome }}</strong></td><td class="nw">{{ i.cpf|fmt_cpf }}</td>
+            <td class="nw"><a href="https://wa.me/55{{ i.telefone }}" target="_blank" rel="noopener">{{ i.telefone|fmt_tel }}</a></td>
+            <td>{{ i.email }}</td><td class="nw">{{ i.nascimento }}</td><td>{{ i.curso }}</td><td class="nw">{{ i.criado_em|dt }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table></div>
+    {{ paginacao() }}
+    {% endif %}
+</div>
+
+<!-- ═══ DASHBOARD ═══ -->
+{% elif aba == 'dashboard' %}
+{% macro grafico_rosca(titulo, itens, rotulo_centro='') %}
+<div class="form-card dash-card">
+    <div class="dash-titulo centro">{{ titulo }}</div>
+    {% if itens %}
+    <div class="rosca-wrap">
+        <svg viewBox="-100 -100 200 200" class="rosca" role="img" aria-label="{{ titulo }}">
+            {% for fz in rosca(itens) %}<path d="{{ fz.d }}" fill="{{ fz.cor }}" stroke="#fff" stroke-width="2" fill-rule="evenodd"><title>{{ fz.nome }}: {{ fz.v|milhar }} ({{ fz.pct }}%)</title></path>{% endfor %}
+            <text x="0" y="6" text-anchor="middle" class="rosca-centro">{{ itens|sum(attribute=1)|milhar }}</text>
+        </svg>
+        <ul class="legenda">
+            {% for fz in rosca(itens) %}<li><span class="leg-cor" style="background:{{ fz.cor }}"></span><span class="leg-nome">{{ fz.nome }}</span><span class="leg-num">{{ fz.v|milhar }} · {{ fz.pct }}%</span></li>{% endfor %}
+        </ul>
+    </div>
+    {% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
+</div>
+{% endmacro %}
+
+<div class="kpis kpis-4 dash-kpis">
+    {% for nome, valor in dash.kpis %}
+    <div class="kpi kpi-ouro {{ 'kpi-preto' if loop.index == 2 }}"><div class="kpi-nome">{{ nome }}</div><div class="kpi-valor">{{ valor|milhar }}</div></div>
+    {% endfor %}
+</div>
+
+<div class="dash-grid">
+    <div class="form-card dash-card full">
+        <div class="dash-titulo centro">INSCRIÇÕES POR DATA</div>
+        {% if dash.por_dia %}
+        {% set n = dash.por_dia|length %}{% set W = [n * 26 + 50, 760]|max %}{% set H = 180 %}{% set mx = dash.max_dia %}
+        {% set larg = (W - 50) / n %}
+        <div style="overflow-x:auto;" class="rolar-fim">
+        <svg viewBox="0 0 {{ W }} {{ H + 58 }}" class="linha-svg" style="min-width:{{ W }}px;" role="img" aria-label="Inscrições por data">
+            {% for g_ in [0, 0.5, 1] %}
+            <line x1="34" x2="{{ W - 6 }}" y1="{{ 14 + (1 - g_) * H }}" y2="{{ 14 + (1 - g_) * H }}" class="grade"/>
+            <text x="28" y="{{ 18 + (1 - g_) * H }}" class="eixo" text-anchor="end">{{ (mx * g_)|round|int }}</text>
+            {% endfor %}
+            {% for d, v in dash.por_dia %}
+            {% set x = 40 + loop.index0 * larg %}{% set h = (v / mx) * H %}
+            <g class="ponto"><rect x="{{ x }}" y="{{ 14 + H - h }}" width="{{ [larg - 4, 3]|max }}" height="{{ [h, 0]|max }}" rx="3" class="barra-ouro"/>
+                <title>{{ d }}: {{ v }} inscriç{{ 'ões' if v != 1 else 'ão' }}</title></g>
+            {% if v and larg >= 18 %}<text x="{{ x + (larg - 4) / 2 }}" y="{{ 10 + H - h }}" class="valor-barra" text-anchor="middle">{{ v }}</text>{% endif %}
+            {% if larg >= 18 or loop.index0 % ((18 // larg)|int + 1) == 0 %}
+            <text transform="translate({{ x + (larg - 4) / 2 + 3 }},{{ H + 22 }}) rotate(-90)" class="eixo" text-anchor="end">{{ d }}</text>{% endif %}
+            {% endfor %}
+        </svg>
+        </div>
+        {% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
+    </div>
+
+    {{ grafico_rosca('TURMAS ESCOLHIDAS', dash.turmas) }}
+
+    <div class="form-card dash-card">
+        <div class="dash-titulo centro">CURSOS ESCOLHIDOS</div>
+        {% if dash.cursos %}{% set mx = dash.cursos[0][1] %}
+        {% for nome, v in dash.cursos %}
+        <div class="barra-linha" title="{{ nome }}: {{ v }}"><span class="bl-nome">{{ nome }}</span>
+            <span class="bl-trilho"><span class="bl-barra ouro" style="width:{{ (v * 100 / mx)|round(1) }}%"></span></span><span class="bl-valor">{{ v|milhar }}</span></div>
+        {% endfor %}{% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
+    </div>
+
+    {{ grafico_rosca('INSCRIÇÕES POR LOCAL', dash.locais) }}
+    {{ grafico_rosca('SEXO', dash.sexo) }}
+
+    <div class="form-card dash-card">
+        <div class="dash-titulo centro">VAGAS PREENCHIDAS</div>
+        <table><thead><tr><th>Cursos</th><th>Vagas</th><th>MTR</th><th></th></tr></thead><tbody>
+        {% for v in dash.vagas %}
+        <tr><td>{{ v.curso }}</td><td>{{ v.vagas|milhar }}</td><td>{{ v.mtr|milhar }}</td><td class="centro" title="{{ v.pct }}%">{{ '✅' if v.ok else '❌' }}</td></tr>
+        {% else %}<tr><td colspan="4" class="sub">Sem cursos.</td></tr>{% endfor %}
+        </tbody></table>
+        <p class="helper">Após preenchida a vaga, será sinalizado ✅ (MTR ≥ vagas). As vagas vêm das fichas ou da aba Conferências.</p>
+    </div>
+
+    {% for titulo, itens in dash.barras %}
+    <div class="form-card dash-card">
+        <div class="dash-titulo">{{ titulo }}</div>
+        {% if itens %}{% set mx = itens|map(attribute=1)|max %}
+        {% for nome, v in itens %}
+        <div class="barra-linha" title="{{ nome }}: {{ v }}"><span class="bl-nome {{ 'texto-erro' if titulo == 'OBS' and nome.upper().startswith('ERRO') }}">{{ nome }}</span>
+            <span class="bl-trilho"><span class="bl-barra ouro" style="width:{{ (v * 100 / (mx or 1))|round(1) }}%"></span></span><span class="bl-valor">{{ v|milhar }}</span></div>
+        {% endfor %}{% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
+    </div>
+    {% endfor %}
+</div>
+<p class="helper centro">O dashboard conta as linhas da aba Matrículas (uma por CPF + curso), igual à planilha. Os filtros do topo valem para tudo.</p>
+
+<!-- ═══ PORTAL ═══ -->
+{% elif aba == 'portal' %}
+<div class="form-card">
+    <div class="card-title">📲 Acessos gerados ao Portal do Aluno — AVA (plataforma EAD)</div>
+    <div class="funil">
+        {% for nome, n, pct in funil %}
+        <div class="funil-etapa"><div class="kpi-nome">{{ nome }}</div><div class="kpi-valor">{{ n|milhar }}</div>
+            {% if pct is not none %}<div class="funil-pct">| {{ '%.2f'|format(pct) }}%</div>{% endif %}</div>
+        {% if not loop.last %}<div class="funil-seta">→</div>{% endif %}
+        {% endfor %}
+    </div>
+    <p class="helper">Aparecem aqui os alunos com <strong>MTR ☑</strong> na aba Matrículas. Preencha o login e a senha do AVA quando o acesso for gerado e marque as etapas. A % de cada etapa é sobre a anterior.</p>
+</div>
+<div class="form-card tabela-card">
+    {% if not leads %}
+    <div class="vazio"><div class="big">📲</div><p style="color:var(--muted);">Nenhum aluno com MTR marcado{{ ' com esses filtros' if filtros_ativos }}.</p></div>
+    {% else %}
+    {{ paginacao() }}
+
+    <div class="tabela-wrap"><table class="tabela-leads tabela-navegavel">
+        <thead><tr><th>#</th><th>DATA</th><th>ALUNO</th><th>LOGIN</th><th>SENHA</th><th>CURSO</th><th>TURMA</th><th>LOCAL</th><th>1º CONTATO</th><th>PIT 7</th><th>PIT V</th></tr></thead>
+        <tbody>
+        {% for i in leads %}
+        <tr><td class="sub">{{ loop.index + (pag.pag - 1) * pag.por_pagina }}</td>
+            <td class="nw">{{ i.ava_em.strftime('%d/%m/%Y') if i.ava_em }}</td>
+            <td class="nw"><strong>{{ i.nome }}</strong><div class="sub">{{ i.cpf|fmt_cpf }}</div></td>
+            <td>{{ texto(i, 'ava_login', 140) }}</td><td>{% if pode_editar %}{{ texto(i, 'ava_senha', 110) }}{% else %}<span class="sub">{{ '••••' if i.ava_senha }}</span>{% endif %}</td>
+            <td>{{ i.curso }}</td><td class="nw">{{ i.turma }}</td><td>{{ i.local }}</td>
+            <td class="centro">{{ caixa(i, 'ava_contato') }}</td><td class="centro">{{ caixa(i, 'ava_pit7') }}</td><td class="centro">{{ caixa(i, 'ava_pitv') }}</td></tr>
+        {% endfor %}
+        </tbody>
+    </table></div>
+    {{ paginacao() }}
+    {% endif %}
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+const URL_NOVA_OBS = '{{ link_nova_obs }}';
+const CSRF = '{{ csrf_token() }}';
+const GENEROS = {{ generos|tojson }};
+const fmtCpf = v => { const d = (v || '').replace(/\D/g, ''); return d.length === 11 ? d.slice(0,3)+'.'+d.slice(3,6)+'.'+d.slice(6,9)+'-'+d.slice(9) : (v || ''); };
+const fmtTel = v => { const d = (v || '').replace(/\D/g, ''); return d.length === 11 ? '('+d.slice(0,2)+') '+d.slice(2,7)+'-'+d.slice(7) : d.length === 10 ? '('+d.slice(0,2)+') '+d.slice(2,6)+'-'+d.slice(6) : (v || ''); };
+
+/* ── OBS: escolher ou criar uma observação nova ─────────────────────────── */
+async function escolherObs(sel){
+    if (sel.value !== '__nova__') { sel.dataset.anterior = sel.value; return salvar(sel, sel.value); }
+    const nome = (prompt('Nova observação (vai aparecer na lista de todas as linhas):') || '').trim();
+    if (!nome) { sel.value = sel.dataset.anterior || ''; return; }
+    const dados = new FormData(); dados.append('csrf_token', CSRF); dados.append('nome', nome);
+    try {
+        const r = await fetch(URL_NOVA_OBS, {method: 'POST', body: dados, headers: {'X-Requested-With': 'fetch'}});
+        const j = await r.json();
+        if (!r.ok || !j.ok) throw new Error(j.erro || 'erro');
+        if (j.nova) document.querySelectorAll('select.obs-sel').forEach(s => {
+            const o = document.createElement('option'); o.value = o.textContent = j.nome;
+            const nova = s.querySelector('option[value="__nova__"]'); s.insertBefore(o, nova);
+        });
+        document.querySelectorAll('select[name="obs"]').forEach(f => {   // filtro do topo
+            if (![...f.options].some(o => o.value === j.nome)) { const o = document.createElement('option'); o.value = o.textContent = j.nome; f.appendChild(o); }
+        });
+        sel.value = j.nome; sel.dataset.anterior = j.nome;
+        salvar(sel, j.nome);
+    } catch (e) { alert(e.message && e.message !== 'erro' ? e.message : 'Não foi possível criar a observação.'); sel.value = sel.dataset.anterior || ''; }
+}
+
+/* ── Navegar pelas células com as setas (como numa planilha) ──────────── */
+document.querySelectorAll('.tabela-navegavel').forEach(tabela => {
+    const corpo = tabela.tBodies[0]; if (!corpo) return;
+    corpo.querySelectorAll('td').forEach(td => td.tabIndex = -1);
+    let atual = null;
+    const editavel = td => td.querySelector('select:not([disabled]), input[type=text]:not([readonly])');
+    const caixa = td => td.querySelector('input[type=checkbox]:not([disabled])');
+    function marcar(td){
+        if (atual) atual.classList.remove('cel-ativa');
+        atual = td; td.classList.add('cel-ativa');
+    }
+    function selecionar(td){
+        if (!td) return;
+        marcar(td); td.focus({preventScroll: true});
+        td.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    }
+    function mover(dl, dc){
+        if (!atual) return selecionar(corpo.rows[0] && corpo.rows[0].cells[0]);
+        const linha = corpo.rows[atual.parentElement.sectionRowIndex + dl];
+        if (linha) selecionar(linha.cells[Math.min(Math.max(atual.cellIndex + dc, 0), linha.cells.length - 1)]);
+    }
+    function editarDado(td, texto){
+        if (td.querySelector('.cel-campo')) return;
+        const campo = td.dataset.campo, original = td.innerHTML, valor = td.dataset.valor;
+        let c;
+        if (campo === 'genero') {
+            c = document.createElement('select');
+            GENEROS.forEach(gn => { const o = document.createElement('option'); o.value = o.textContent = gn; c.appendChild(o); });
+            c.value = valor;
+        } else {
+            c = document.createElement('input'); c.type = 'text';
+            c.value = texto !== undefined ? texto : (campo === 'cpf' ? fmtCpf(valor) : campo === 'telefone' ? fmtTel(valor) : valor);
+        }
+        c.className = 'cel-campo';
+        td.innerHTML = ''; td.appendChild(c); td.classList.add('editando'); c.focus();
+        if (texto === undefined && c.select) c.select();
+        let fechado = false;
+        const fechar = async (salvarValor, descer) => {
+            if (fechado) return; fechado = true;
+            const novo = c.value;
+            if (!salvarValor || novo === (campo === 'cpf' ? fmtCpf(valor) : campo === 'telefone' ? fmtTel(valor) : valor)) {
+                td.innerHTML = original; td.classList.remove('editando');
+            } else {
+                const dados = new FormData(); dados.append('csrf_token', CSRF); dados.append(campo, novo);
+                try {
+                    const r = await fetch(td.dataset.url, {method: 'POST', body: dados, headers: {'X-Requested-With': 'fetch'}});
+                    const j = await r.json();
+                    if (!r.ok || !j.ok) throw new Error(j.erro || 'Não foi possível salvar.');
+                    td.textContent = j.exibir; td.dataset.valor = j.valor;
+                    td.classList.add('salvo'); setTimeout(() => td.classList.remove('salvo'), 1200);
+                } catch (e) { alert(e.message); td.innerHTML = original; }
+                td.classList.remove('editando');
+            }
+            selecionar(td); if (descer) mover(1, 0);
+        };
+        c.addEventListener('keydown', e => {
+            if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); fechar(true, true); }
+            else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); fechar(false, false); }
+            else if (e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); fechar(true, false).then(() => mover(0, e.shiftKey ? -1 : 1)); }
+            else if (c.tagName === 'INPUT' && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+                e.preventDefault(); e.stopPropagation(); fechar(true, false).then(() => mover(e.key === 'ArrowUp' ? -1 : 1, 0));
+            }
+        });
+        c.addEventListener('blur', () => fechar(true, false));
+    }
+    function editar(td, texto){
+        if (td.dataset.campo) return editarDado(td, texto);
+        const cb = caixa(td);
+        if (cb) { cb.click(); return; }
+        const c = editavel(td); if (!c) return;
+        c.focus();
+        if (c.tagName === 'SELECT') { try { c.showPicker(); } catch (e) {} }
+        else if (texto !== undefined) { c.value = texto; }
+        else c.select();
+    }
+    // depois de escolher na lista da OBS, o foco volta para a célula (as setas voltam a andar, sem trocar a OBS)
+    tabela.addEventListener('change', e => {
+        if (e.target.tagName !== 'SELECT' || e.target.value === '__nova__') return;
+        const td = e.target.closest('td');
+        setTimeout(() => { if (document.activeElement === e.target) { marcar(td); td.focus({preventScroll: true}); } }, 0);
+    });
+    tabela.addEventListener('dblclick', e => { const td = e.target.closest('tbody td'); if (td && td.dataset.campo) editarDado(td); });
+    tabela.addEventListener('mousedown', e => { const td = e.target.closest('tbody td'); if (td) marcar(td); });
+    tabela.addEventListener('focusin', e => { const td = e.target.closest('tbody td'); if (td && td !== atual) marcar(td); });
+    tabela.addEventListener('keydown', e => {
+        const td = e.target.closest('tbody td'); if (!td) return;
+        const setas = {ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1]};
+        if (e.target.classList.contains('cel-campo')) return;   // a célula em edição cuida das teclas
+        const emEdicao = e.target.matches('select, input[type=text]');
+        if (emEdicao) {
+            if (e.key === 'Escape') { e.preventDefault(); selecionar(td); }
+            else if (e.key === 'Enter') { e.preventDefault(); selecionar(td); mover(1, 0); }       // como na planilha: Enter desce
+            else if (e.target.tagName === 'INPUT' && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+                e.preventDefault(); selecionar(td); mover(...setas[e.key]);
+            }
+            return;   // dentro da edição, ← → movem o cursor do texto e ↑ ↓ escolhem na lista
+        }
+        if (setas[e.key]) { e.preventDefault(); mover(...setas[e.key]); }
+        else if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); editar(td); }
+        else if (e.key === ' ' && caixa(td)) { e.preventDefault(); caixa(td).click(); }
+        else if (e.key === 'Tab') { e.preventDefault(); mover(0, e.shiftKey ? -1 : 1); }
+        else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            const c = editavel(td);
+            if (td.dataset.campo && td.dataset.campo !== 'genero') { e.preventDefault(); editarDado(td, e.key); }
+            else if (c && c.tagName === 'INPUT') { e.preventDefault(); editar(td, e.key); }
+        }
+    });
+});
+
+document.querySelectorAll('.rolar-fim').forEach(el => el.scrollLeft = el.scrollWidth);   // mostra os dias mais recentes
+async function salvar(el, valor){
+    const dados = new FormData();
+    dados.append('csrf_token', '{{ csrf_token() }}');
+    dados.append(el.dataset.campo, valor);
+    el.classList.add('salvando');
+    try {
+        const r = await fetch(el.dataset.url, {method: 'POST', body: dados, headers: {'X-Requested-With': 'fetch'}});
+        if (!r.ok) throw new Error();
+        if (el.dataset.campo === 'obs') {
+            const erro = (valor || '').toUpperCase().startsWith('ERRO');
+            el.classList.toggle('erro', erro);
+            const tr = el.closest('tr'); if (tr && tr.closest('.tabela-matriculas')) tr.classList.toggle('linha-erro', erro);
+        }
+        el.classList.add('salvo'); setTimeout(() => el.classList.remove('salvo'), 1200);
+    } catch (e) {
+        alert('Não foi possível salvar. Recarregue a página e tente de novo.');
+        if (el.type === 'checkbox') el.checked = !el.checked;
+    }
+    el.classList.remove('salvando');
+}
+</script>
+{% endblock %}
