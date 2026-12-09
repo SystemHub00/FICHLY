@@ -82,17 +82,30 @@
 
 {# ───────── macros ───────── #}
 {% macro paginacao() %}
-{# rolagem infinita: sem botões — as próximas linhas carregam sozinhas ao rolar #}
+{# rolagem infinita: sem botões de página — as linhas carregam sozinhas ao rolar (para baixo e para cima) #}
 {% if pag and pag.total %}
-<div class="rolagem-info"><span class="sub"><strong class="rolagem-ate">{{ pag.ate|milhar }}</strong> de {{ pag.total|milhar }}</span></div>
+<div class="rolagem-info">
+    {% if aba in ('inscricoes', 'filtradas', 'matriculas') and pag.paginas > 1 %}
+    <a class="btn-pular" href="{{ link_leads(aba=aba, **fp) }}" title="Voltar para a primeira inscrição">⤒ Primeira</a>
+    <a class="btn-pular destaque" href="{{ link_leads(aba=aba, pag=pag.paginas, fim=1, **fp) }}" title="Ir direto para a última inscrição">⤓ Ir para a última</a>
+    {% endif %}
+    <span class="sub">linhas <strong class="rolagem-de">{{ pag.de|milhar }}</strong>–<strong class="rolagem-ate">{{ pag.ate|milhar }}</strong> de {{ pag.total|milhar }}</span>
+</div>
+{% endif %}
+{% endmacro %}
+
+{% macro carregar_antes() %}
+{% if pag and pag.pag > 1 %}
+<div class="rolagem-sentinela rolagem-topo" data-dir="-1"><span class="rolagem-spin"></span> Carregando anteriores…</div>
 {% endif %}
 {% endmacro %}
 
 {% macro carregar_mais() %}
-{% if pag and pag.paginas > 1 %}
-<div class="rolagem-sentinela" data-pag="{{ pag.pag }}" data-paginas="{{ pag.paginas }}" data-total="{{ pag.total }}"
-     data-url="{{ link_leads(aba=aba, **fp) }}"><span class="rolagem-spin"></span> Carregando mais…</div>
+{% if pag and pag.pag < pag.paginas %}
+<div class="rolagem-sentinela" data-dir="1"><span class="rolagem-spin"></span> Carregando mais…</div>
 {% endif %}
+{% if pag %}<span class="rolagem-dados" hidden data-pag="{{ pag.pag }}" data-paginas="{{ pag.paginas }}" data-total="{{ pag.total }}"
+      data-por="{{ pag.por_pagina }}" data-fim="{{ '1' if request.args.get('fim') == '1' else '' }}" data-url="{{ link_leads(aba=aba, **fp) }}"></span>{% endif %}
 {% endmacro %}
 
 {% macro vazio() %}
@@ -123,7 +136,7 @@
 {% macro tabela_inscricoes(leads) %}
 {% if not leads %}{{ vazio() }}{% else %}
 {{ paginacao() }}
-<div class="tabela-wrap"><table class="tabela-leads tabela-navegavel">
+<div class="tabela-wrap">{{ carregar_antes() }}<table class="tabela-leads tabela-navegavel">
     <thead><tr><th>Data Envio</th><th>Protocolo</th><th>Nome</th><th>Gênero</th><th>CPF</th><th>Nascimento</th>
         <th>Whatsapp</th><th>Email</th><th>CEP</th><th>Bairro</th><th>Local do Curso</th><th>Curso</th>
         <th>Turma</th><th>Dias de Aula</th><th>Horário</th><th>Data de Início</th><th>Encerramento</th>
@@ -185,7 +198,7 @@
     <p class="card-desc tabela-desc">Selecione as linhas na 1ª coluna (Shift + clique seleciona um intervalo) e marque Em turma ou MTR de uma vez.
         Shift + clique direto nas caixinhas de Em turma/MTR também copia a marcação para o intervalo.</p>
     {% endif %}
-    <div class="tabela-wrap"><table class="tabela-leads tabela-matriculas tabela-navegavel">
+    <div class="tabela-wrap">{{ carregar_antes() }}<table class="tabela-leads tabela-matriculas tabela-navegavel">
         <thead><tr>{% if pode_editar %}<th class="col-sel"><input type="checkbox" id="sel-pagina" title="Selecionar todas as linhas carregadas" onchange="selecionarPagina(this.checked)"></th>{% endif %}<th>OBS</th><th>DATA</th><th>NOME</th><th>EM TURMA</th><th>MTR</th><th>CPF</th><th>GÊNERO</th><th>CURSO</th>
             <th>WHATSAPP</th><th>CEP</th><th>EMAIL</th><th>LOCAL DO CURSO</th><th>DATA DE INÍCIO</th><th>HORÁRIO</th>
             <th>TURMA</th><th>Dias De Aula</th><th>NASCIMENTO</th></tr></thead>
@@ -297,7 +310,7 @@
     <div class="vazio"><div class="big">✅</div><p style="color:var(--muted);">Nada para conferir.</p></div>
     {% else %}
     {{ paginacao() }}
-    <div class="tabela-wrap"><table class="tabela-leads">
+    <div class="tabela-wrap">{{ carregar_antes() }}<table class="tabela-leads">
         <thead><tr><th>Motivo</th><th>Sugestão</th><th>OBS</th><th>Nome</th><th>CPF</th><th>Whatsapp</th><th>Email</th><th>Nascimento</th><th>Curso</th><th>Data</th></tr></thead>
         <tbody>
         {% for i, probs in erros %}
@@ -559,7 +572,7 @@
     {% else %}
     {{ paginacao() }}
     <p class="card-desc tabela-desc">Dica: na coluna LOGIN dá para colar a mensagem inteira do APP, que login e senha se separam sozinhos.</p>
-    <div class="tabela-wrap"><table class="tabela-leads tabela-navegavel">
+    <div class="tabela-wrap">{{ carregar_antes() }}<table class="tabela-leads tabela-navegavel">
         <thead><tr><th>#</th><th>DATA</th><th>ALUNO</th><th>LOGIN</th><th>SENHA</th><th>CURSO</th><th>TURMA</th><th>LOCAL</th>
             <th>VISUALIZAÇÃO</th><th>FREQUÊNCIA</th><th>HORAS EAD</th><th>1º CONTATO</th><th>PIT 7</th><th>PIT V</th><th></th></tr></thead>
         <tbody>
@@ -612,34 +625,59 @@ async function escolherObs(sel){
     } catch (e) { alert(e.message && e.message !== 'erro' ? e.message : 'Não foi possível criar a observação.'); sel.value = sel.dataset.anterior || ''; }
 }
 
-/* ── Rolagem infinita: carrega as próximas linhas ao chegar perto do fim ── */
-document.querySelectorAll('.rolagem-sentinela').forEach(sen => {
-    const wrap = sen.closest('.tabela-wrap'), tbody = wrap.querySelector('tbody');
-    const contador = wrap.parentElement.querySelector('.rolagem-ate');
-    const paginas = +sen.dataset.paginas, total = +sen.dataset.total;
-    let pag = +sen.dataset.pag, carregando = false;
-    const io = new IntersectionObserver(async entradas => {
-        if (carregando || !entradas.some(e => e.isIntersecting)) return;
-        carregando = true;
+/* ── Rolagem infinita (para baixo e para cima) + "Ir para a última" ──────── */
+document.querySelectorAll('.rolagem-dados').forEach(dd => {
+    const wrap = dd.closest('.tabela-wrap'), tbody = wrap.querySelector('tbody');
+    const info = wrap.parentElement;
+    const paginas = +dd.dataset.paginas, total = +dd.dataset.total, por = +dd.dataset.por;
+    let ini = +dd.dataset.pag, fim = +dd.dataset.pag;   // páginas já carregadas
+    const ocupado = {};
+    function contador(){
+        const de = info.querySelector('.rolagem-de'), ate = info.querySelector('.rolagem-ate');
+        if (de) de.textContent = ((ini - 1) * por + 1).toLocaleString('pt-BR');
+        if (ate) ate.textContent = Math.min(fim * por, total).toLocaleString('pt-BR');
+    }
+    async function carregar(sen, io){
+        const dir = +sen.dataset.dir, alvo = dir > 0 ? fim + 1 : ini - 1;
+        if (ocupado[dir] || alvo < 1 || alvo > paginas) return;
+        ocupado[dir] = true;
         try {
-            const u = new URL(sen.dataset.url, location.href);
-            u.searchParams.set('pag', pag + 1); u.searchParams.set('parcial', '1'); u.searchParams.set('total', total);
+            const u = new URL(dd.dataset.url, location.href);
+            u.searchParams.set('pag', alvo); u.searchParams.set('parcial', '1'); u.searchParams.set('total', total);
             const r = await fetch(u, {headers: {'X-Requested-With': 'fetch'}});
             if (!r.ok) throw new Error();
             const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-            const linhas = doc.querySelectorAll('.tabela-wrap tbody > tr');
-            linhas.forEach(tr => { const n = document.importNode(tr, true); n.querySelectorAll('td').forEach(td => td.tabIndex = -1); tbody.appendChild(n); });
-            pag++;
-            if (contador) contador.textContent = Math.min(pag * {{ pag.por_pagina if pag else 50 }}, total).toLocaleString('pt-BR');
+            const linhas = [...doc.querySelectorAll('.tabela-wrap tbody > tr')].map(tr => {
+                const n = document.importNode(tr, true); n.querySelectorAll('td').forEach(td => td.tabIndex = -1); return n; });
+            if (dir > 0) { linhas.forEach(n => tbody.appendChild(n)); fim = alvo; }
+            else {          // coloca em cima sem a tela "pular"
+                const antes = wrap.scrollHeight;
+                tbody.prepend(...linhas); ini = alvo;
+                wrap.scrollTop += wrap.scrollHeight - antes;
+            }
+            contador();
             if (typeof atualizarBarra === 'function') atualizarBarra();
-            if (pag >= paginas || !linhas.length) { io.disconnect(); sen.remove(); return; }
+            if ((dir > 0 && fim >= paginas) || (dir < 0 && ini <= 1) || !linhas.length) { io.disconnect(); sen.remove(); return; }
             io.unobserve(sen); io.observe(sen);    // se ainda estiver à vista, carrega a próxima
         } catch (e) {
             sen.innerHTML = 'Não foi possível carregar. <button type="button" class="btn small ghost">Tentar de novo</button>';
-            sen.querySelector('button').onclick = () => { sen.innerHTML = '<span class="rolagem-spin"></span> Carregando mais…'; io.unobserve(sen); io.observe(sen); };
-        } finally { carregando = false; }
-    }, {root: wrap, rootMargin: '0px 0px 600px 0px'});
-    io.observe(sen);
+            sen.querySelector('button').onclick = () => { sen.innerHTML = '<span class="rolagem-spin"></span> Carregando…'; io.unobserve(sen); io.observe(sen); };
+        } finally { ocupado[dir] = false; }
+    }
+    function observar(){
+        wrap.querySelectorAll('.rolagem-sentinela').forEach(sen => {
+            const io = new IntersectionObserver(ents => { if (ents.some(e => e.isIntersecting)) carregar(sen, io); },
+                {root: wrap, rootMargin: sen.dataset.dir === '1' ? '0px 0px 600px 0px' : '600px 0px 0px 0px'});
+            io.observe(sen);
+        });
+    }
+    if (dd.dataset.fim) {      // veio do botão "Ir para a última": desce até a última linha e destaca
+        const ult = tbody.rows[tbody.rows.length - 1];
+        wrap.scrollTop = wrap.scrollHeight;
+        if (ult) { ult.classList.add('linha-ultima'); setTimeout(() => ult.classList.remove('linha-ultima'), 2500); }
+        info.scrollIntoView({block: 'start'});
+        setTimeout(observar, 400);   // só depois de descer, para não carregar as anteriores à toa
+    } else observar();
 });
 
 /* ── Navegar pelas células com as setas (como numa planilha) ──────────── */
