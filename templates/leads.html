@@ -81,6 +81,12 @@
 </form>
 
 {# ───────── macros ───────── #}
+{% set COLS_INSCR = [('Data Envio',140),('Protocolo',105),('Nome',230),('Gênero',95),('CPF',128),('Nascimento',118),
+    ('Whatsapp',135),('Email',210),('CEP',92),('Bairro',140),('Local do Curso',230),('Curso',225),('Turma',120),('Dias de Aula',150),
+    ('Horário',120),('Data de Início',125),('Encerramento',122),('Endereço do Curso',220),('Como Conheceu',140),('Endereço do Aluno',220)] %}
+{% set COLS_MATR = [('OBS',180),('DATA',100),('NOME',230),('EM TURMA',98),('MTR',60),('CPF',128),('GÊNERO',95),('CURSO',225),
+    ('WHATSAPP',135),('CEP',92),('EMAIL',210),('LOCAL DO CURSO',230),('DATA DE INÍCIO',125),('HORÁRIO',120),('TURMA',120),
+    ('Dias De Aula',150),('NASCIMENTO',118)] %}
 {% macro paginacao() %}
 {# rolagem infinita: sem botões de página — as linhas carregam sozinhas ao rolar (para baixo e para cima) #}
 {% if pag and pag.total %}
@@ -136,11 +142,8 @@
 {% macro tabela_inscricoes(leads) %}
 {% if not leads %}{{ vazio() }}{% else %}
 {{ paginacao() }}
-<div class="tabela-wrap">{{ carregar_antes() }}<table class="tabela-leads tabela-navegavel">
-    <thead><tr><th>Data Envio</th><th>Protocolo</th><th>Nome</th><th>Gênero</th><th>CPF</th><th>Nascimento</th>
-        <th>Whatsapp</th><th>Email</th><th>CEP</th><th>Bairro</th><th>Local do Curso</th><th>Curso</th>
-        <th>Turma</th><th>Dias de Aula</th><th>Horário</th><th>Data de Início</th><th>Encerramento</th>
-        <th>Endereço do Curso</th><th>Como Conheceu</th><th>Endereço do Aluno</th></tr></thead>
+<div class="tabela-wrap">{{ carregar_antes() }}<table class="tabela-leads tabela-navegavel tabela-compacta" style="width:{{ COLS_INSCR|sum(attribute=1) }}px">
+    <thead><tr>{% for nome, w in COLS_INSCR %}<th style="width:{{ w }}px">{{ nome }}</th>{% endfor %}</tr></thead>
     <tbody>
     {% for i in leads %}
     <tr><td class="nw">{{ i.criado_em|dt }}</td><td class="nw sub">{{ i.protocolo }}</td>
@@ -186,8 +189,12 @@
     {% if pode_editar %}
     <div class="lote-barra" id="lote-barra" data-total="{{ pag.total }}">
         <span class="lote-conta"><strong id="lote-n">0</strong> selecionado(s)</span>
-        <button type="button" class="lote-todos" id="lote-todos" onclick="selecionarTodosFiltro()" hidden>
+        <button type="button" class="lote-todos" id="lote-todos" onclick="selecionarTodosFiltro()">
             Selecionar todos os {{ pag.total|milhar }}{{ ' do filtro' if filtros_ativos }}</button>
+        <span class="lote-faixa" title="Escolha quantas linhas quiser, na ordem da tabela">
+            linhas <input type="number" id="lote-de" min="1" max="{{ pag.total }}" placeholder="1">
+            até <input type="number" id="lote-ate" min="1" max="{{ pag.total }}" placeholder="{{ pag.total }}">
+            <button type="button" onclick="selecionarFaixa()">Selecionar</button></span>
         <span class="lote-sep"></span>
         <span class="lote-grupo"><span class="lote-rot">Em turma</span>
             <button type="button" onclick="marcarLote('em_turma',1)">☑ Marcar</button><button type="button" onclick="marcarLote('em_turma',0)">☐ Desmarcar</button></span>
@@ -195,13 +202,12 @@
             <button type="button" onclick="marcarLote('mtr',1)">☑ Marcar</button><button type="button" onclick="marcarLote('mtr',0)">☐ Desmarcar</button></span>
         <button type="button" class="lote-limpar" onclick="limparSelecao()">✕</button>
     </div>
-    <p class="card-desc tabela-desc">Selecione as linhas na 1ª coluna (Shift + clique seleciona um intervalo) e marque Em turma ou MTR de uma vez.
-        Shift + clique direto nas caixinhas de Em turma/MTR também copia a marcação para o intervalo.</p>
+    <p class="card-desc tabela-desc">Selecione quantas linhas quiser: pela 1ª coluna (Shift + clique pega um intervalo), pela caixa do cabeçalho (todas)
+        ou digitando “linhas de … até …”. Depois marque Em turma ou MTR de uma vez.</p>
     {% endif %}
-    <div class="tabela-wrap">{{ carregar_antes() }}<table class="tabela-leads tabela-matriculas tabela-navegavel">
-        <thead><tr>{% if pode_editar %}<th class="col-sel"><input type="checkbox" id="sel-pagina" title="Selecionar todas as linhas carregadas" onchange="selecionarPagina(this.checked)"></th>{% endif %}<th>OBS</th><th>DATA</th><th>NOME</th><th>EM TURMA</th><th>MTR</th><th>CPF</th><th>GÊNERO</th><th>CURSO</th>
-            <th>WHATSAPP</th><th>CEP</th><th>EMAIL</th><th>LOCAL DO CURSO</th><th>DATA DE INÍCIO</th><th>HORÁRIO</th>
-            <th>TURMA</th><th>Dias De Aula</th><th>NASCIMENTO</th></tr></thead>
+    <div class="tabela-wrap">{{ carregar_antes() }}<table class="tabela-leads tabela-matriculas tabela-navegavel tabela-compacta" style="width:{{ COLS_MATR|sum(attribute=1) + (40 if pode_editar else 0) }}px">
+        <thead><tr>{% if pode_editar %}<th class="col-sel" style="width:40px"><input type="checkbox" id="sel-pagina" title="Selecionar todos os {{ pag.total|milhar }}{{ ' do filtro' if filtros_ativos }}" onchange="selecionarPagina(this.checked)"></th>{% endif %}
+            {% for nome, w in COLS_MATR %}<th style="width:{{ w }}px">{{ nome }}</th>{% endfor %}</tr></thead>
         <tbody>
         {% for i in leads %}
         <tr class="{{ 'linha-erro' if (i.obs or '').upper().startswith('ERRO') }}">
@@ -680,6 +686,12 @@ document.querySelectorAll('.rolagem-dados').forEach(dd => {
     } else observar();
 });
 
+/* ── Texto cortado com "…": mostra o conteúdo inteiro ao passar o mouse ── */
+document.addEventListener('mouseover', e => {
+    const td = e.target.closest && e.target.closest('.tabela-compacta td');
+    if (td && !td.title && td.scrollWidth > td.clientWidth + 1) td.title = td.innerText.trim();
+});
+
 /* ── Navegar pelas células com as setas (como numa planilha) ──────────── */
 document.querySelectorAll('.tabela-navegavel').forEach(tabela => {
     const corpo = tabela.tBodies[0]; if (!corpo) return;
@@ -804,22 +816,44 @@ function enviarAcesso(a){
 const LOTE_URL = '{{ link_lote }}';
 const FILTROS = {{ f|tojson }};
 let loteTodos = false, ultimaSel = null, ultimaCaixa = {};
+let loteFaixa = null;     // {de, ate} — seleção por número de linha (vale para todas as linhas, carregadas ou não)
 function linhasSel(){ return [...document.querySelectorAll('.sel-linha')]; }
+function numLinha(cb){        // nº da linha na tabela inteira (conta as que ainda não foram carregadas acima)
+    const dd = document.querySelector('.rolagem-dados');
+    const ini = dd ? (+(document.querySelector('.rolagem-de') || {}).textContent?.replace(/\D/g, '') || 1) : 1;
+    return ini + linhasSel().indexOf(cb);
+}
+function totalFiltro(){ const b = document.getElementById('lote-barra'); return b ? +b.dataset.total : 0; }
+function qtdSelecionada(){
+    if (loteTodos) return totalFiltro();
+    if (loteFaixa) return (loteFaixa.ate || totalFiltro()) - loteFaixa.de + 1;
+    return linhasSel().filter(c => c.checked).length;
+}
+function aplicarModoNasLinhas(){      // linhas novas (carregadas pela rolagem) já chegam marcadas
+    if (!loteTodos && !loteFaixa) return;
+    linhasSel().forEach(c => { const n = numLinha(c); c.checked = loteTodos || (n >= loteFaixa.de && n <= (loteFaixa.ate || Infinity)); });
+}
 function atualizarBarra(){
     const barra = document.getElementById('lote-barra'); if (!barra) return;
-    const marcadas = linhasSel().filter(c => c.checked);
-    const total = +barra.dataset.total;
-    document.getElementById('lote-n').textContent = loteTodos ? total.toLocaleString('pt-BR') : marcadas.length;
-    barra.classList.toggle('ativa', loteTodos || marcadas.length > 0);
-    const todasPag = marcadas.length && marcadas.length === linhasSel().length;
-    document.getElementById('lote-todos').hidden = loteTodos || !todasPag || total <= linhasSel().length;
-    const sp = document.getElementById('sel-pagina'); if (sp) { sp.checked = todasPag; sp.indeterminate = !todasPag && marcadas.length > 0; }
-    marcadas.forEach(c => c.closest('tr').classList.add('selecionada'));
-    linhasSel().filter(c => !c.checked).forEach(c => c.closest('tr').classList.remove('selecionada'));
+    aplicarModoNasLinhas();
+    const qtd = qtdSelecionada(), total = totalFiltro();
+    document.getElementById('lote-n').textContent = qtd.toLocaleString('pt-BR');
+    barra.classList.toggle('ativa', qtd > 0);
+    document.getElementById('lote-todos').hidden = loteTodos || total <= 0;
+    const sp = document.getElementById('sel-pagina');
+    if (sp) { sp.checked = loteTodos || (qtd > 0 && qtd === total); sp.indeterminate = !sp.checked && qtd > 0; }
+    linhasSel().forEach(c => c.closest('tr').classList.toggle('selecionada', c.checked));
 }
-function selecionarPagina(v){ loteTodos = false; linhasSel().forEach(c => c.checked = v); atualizarBarra(); }
-function selecionarTodosFiltro(){ loteTodos = true; linhasSel().forEach(c => c.checked = true); atualizarBarra(); }
-function limparSelecao(){ selecionarPagina(false); }
+function selecionarPagina(v){ loteFaixa = null; loteTodos = !!v; if (!v) linhasSel().forEach(c => c.checked = false); atualizarBarra(); }
+function selecionarTodosFiltro(){ loteFaixa = null; loteTodos = true; atualizarBarra(); }
+function selecionarFaixa(){
+    const total = totalFiltro();
+    let de = parseInt(document.getElementById('lote-de').value || '1', 10), ate = parseInt(document.getElementById('lote-ate').value || total, 10);
+    if (!(de >= 1) || !(ate >= de)) { alert('Confira as linhas: a final precisa ser maior ou igual à inicial.'); return; }
+    ate = Math.min(ate, total); loteTodos = false; loteFaixa = {de, ate}; atualizarBarra();
+}
+function limparSelecao(){ loteTodos = false; loteFaixa = null; linhasSel().forEach(c => c.checked = false);
+    ['lote-de', 'lote-ate'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; }); atualizarBarra(); }
 document.addEventListener('click', e => {
     const c = e.target;
     if (c.classList && c.classList.contains('sel-linha')) {
@@ -828,7 +862,8 @@ document.addEventListener('click', e => {
             const [a, b] = [Math.min(i, ultimaSel), Math.max(i, ultimaSel)];
             for (let k = a; k <= b; k++) todas[k].checked = c.checked;
         }
-        ultimaSel = i; if (!c.checked) loteTodos = false; atualizarBarra();
+        if (loteTodos || loteFaixa) { loteTodos = false; loteFaixa = null; }
+        ultimaSel = i; atualizarBarra();
     }
     if (c.classList && c.classList.contains('caixa') && c.closest('.tabela-matriculas') && ['em_turma','mtr'].includes(c.dataset.campo)) {
         const col = [...document.querySelectorAll(`.tabela-matriculas .caixa[data-campo="${c.dataset.campo}"]`)], i = col.indexOf(c);
@@ -846,7 +881,10 @@ document.addEventListener('click', e => {
 async function enviarLote(campo, valor, ids, caixas){
     const dados = new FormData();
     dados.append('csrf_token', '{{ csrf_token() }}'); dados.append('campo', campo); dados.append('valor', valor);
-    if (ids === null) { dados.append('todos', '1'); for (const [k, v] of Object.entries(FILTROS)) dados.append('f_' + k, v || ''); }
+    if (ids === null) {
+        dados.append('todos', '1'); for (const [k, v] of Object.entries(FILTROS)) dados.append('f_' + k, v || '');
+        if (loteFaixa) { dados.append('de_linha', loteFaixa.de); dados.append('ate_linha', loteFaixa.ate); }
+    }
     else dados.append('ids', ids.join(','));
     const barra = document.getElementById('lote-barra'); if (barra) barra.classList.add('salvando');
     try {
@@ -860,11 +898,16 @@ async function enviarLote(campo, valor, ids, caixas){
 }
 async function marcarLote(campo, valor){
     const nome = campo === 'mtr' ? 'MTR' : 'Em turma';
-    if (loteTodos) {
-        const total = (+document.getElementById('lote-barra').dataset.total).toLocaleString('pt-BR');
-        if (!confirm(`${valor ? 'Marcar' : 'Desmarcar'} ${nome} em todos os ${total} leads${Object.values(FILTROS).some(Boolean) ? ' do filtro' : ''}?`)) return;
+    if (loteTodos || loteFaixa) {
+        const qtd = qtdSelecionada().toLocaleString('pt-BR');
+        const onde = loteFaixa ? ` (linhas ${loteFaixa.de.toLocaleString('pt-BR')} a ${loteFaixa.ate.toLocaleString('pt-BR')})` : (Object.values(FILTROS).some(Boolean) ? ' do filtro' : '');
+        if (!confirm(`${valor ? 'Marcar' : 'Desmarcar'} ${nome} em ${qtd} leads${onde}?`)) return;
         const j = await enviarLote(campo, valor, null, null);
-        if (j) location.reload();
+        if (j) {
+            linhasSel().filter(c => c.checked).forEach(c => { const x = c.closest('tr').querySelector(`.caixa[data-campo="${campo}"]`); if (x) x.checked = !!valor; });
+            const aviso = document.getElementById('lote-n'); aviso.textContent = `${j.alterados.toLocaleString('pt-BR')} ✓`;
+            setTimeout(atualizarBarra, 1500);
+        }
         return;
     }
     const sel = linhasSel().filter(c => c.checked);
