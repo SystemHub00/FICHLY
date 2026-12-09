@@ -261,6 +261,7 @@ class Ficha(db.Model):
 
     locais_json = db.Column(db.Text, default="[]")
     turmas_json = db.Column(db.Text, default="[]")
+    dominio = db.Column(db.String(253), unique=True)   # domínio próprio (ex.: inscricoes.meusite.com.br) — só no editar
     emojis_json = db.Column(db.Text)              # {"curso (minúsculo)": "💅"} — emoji escolhido p/ cada curso
 
     logo1 = db.Column(db.LargeBinary)
@@ -403,6 +404,7 @@ MIGRACOES = [
     ("projetos", "vagas_cursos_json", "TEXT"),
     ("fichas", "pixel_codigo", "TEXT"),
     ("fichas", "emojis_json", "TEXT"),
+    ("fichas", "dominio", "VARCHAR(253)"),
     ("projetos", "api_token", "VARCHAR(48)"),
     ("projetos", "api_mapa_json", "TEXT"),
     ("projetos", "api_ultimo_em", "TIMESTAMP"),
@@ -475,6 +477,7 @@ with app.app_context():
             _executar_sem_falhar("ALTER TABLE inscricoes ALTER COLUMN ficha_id DROP NOT NULL",
                                  "coluna inscricoes.ficha_id agora aceita vazio (leads do endpoint)")
     _executar_sem_falhar("CREATE UNIQUE INDEX IF NOT EXISTS ix_projetos_api_token ON projetos (api_token)")
+    _executar_sem_falhar("CREATE UNIQUE INDEX IF NOT EXISTS ix_fichas_dominio ON fichas (dominio)")
     _executar_sem_falhar("UPDATE inscricoes SET mtr = TRUE WHERE status = 'matriculado' AND (mtr IS NULL OR mtr = FALSE)")
     _executar_sem_falhar("UPDATE inscricoes SET em_turma = FALSE WHERE em_turma IS NULL")
     _executar_sem_falhar("UPDATE inscricoes SET mtr = FALSE WHERE mtr IS NULL")
@@ -770,6 +773,40 @@ def pizza_rotulada(itens, largura=560, altura=270, raio=92, espessura=None, core
 
 app.jinja_env.globals["pizza_rotulada"] = pizza_rotulada
 app.jinja_env.filters["milhar"] = lambda n: f"{int(n or 0):,}".replace(",", ".")
+
+
+_DOMINIOS = {}     # cache host → slug
+
+
+@app.before_request
+def servir_dominio_proprio():
+    """Quem abre o domínio próprio de uma ficha cai direto nela. A plataforma (login, painel)
+    não abre por esse domínio — só a ficha, as páginas dela, os arquivos e o logo."""
+    host = (request.host or "").split(":")[0].lower()
+    if not host or host in ("localhost", "127.0.0.1") or host.endswith(".onrender.com") \
+            or host == os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").lower():
+        return None
+    salvo = _DOMINIOS.get(host)
+    if not salvo or time.time() - salvo[1] > 60:    # 60s: os outros workers também enxergam a troca
+        if len(_DOMINIOS) > 500:
+            _DOMINIOS.clear()
+        try:
+            ficha = Ficha.query.filter_by(dominio=host).first()
+        except Exception:
+            db.session.rollback()
+            return None
+        salvo = _DOMINIOS[host] = (ficha.slug if ficha else None, time.time())
+    slug = salvo[0]
+    if not slug:
+        return None
+    caminho = request.path
+    if caminho == "/":
+        g.dominio_proprio = True
+        g.user = getattr(g, "user", None)
+        return ficha_publica(slug)
+    if caminho.startswith(("/f/", "/static/", "/logo", "/favicon")):
+        return None
+    return redirect("/")
 
 
 @app.before_request
@@ -1088,6 +1125,35 @@ def form_vazio():
 
 
 MAX_PIXEL = 20000
+RE_DOMINIO = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+def normalizar_dominio(txt):
+    """'https://Inscricoes.MeuSite.com.br/ficha' → 'inscricoes.meusite.com.br'"""
+    d = (txt or "").strip().lower()
+    d = re.sub(r"^[a-z]+://", "", d).split("/")[0].split("?")[0].split(":")[0].strip(".")
+    return d
+
+
+def hosts_da_plataforma():
+    hosts = {"localhost", "127.0.0.1"}
+    for h in (request.host, os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")):
+        if h:
+            hosts.add(h.split(":")[0].lower())
+    return hosts
+
+
+def validar_dominio(dom, ficha):
+    if not dom:
+        return None
+    if not RE_DOMINIO.match(dom):
+        return "Domínio inválido. Exemplo: inscricoes.seusite.com.br"
+    if dom in hosts_da_plataforma() or dom.endswith(".onrender.com"):
+        return "Esse é o endereço da própria plataforma. Use um domínio seu."
+    outra = Ficha.query.filter(Ficha.dominio == dom, Ficha.id != ficha.id).first()
+    if outra:
+        return f"Esse domínio já está na ficha “{outra.nome_projeto}”. Tire de lá primeiro."
+    return None
 
 
 def ficha_para_form(ficha):
@@ -1107,6 +1173,7 @@ def ficha_para_form(ficha):
         "inscricoes_abertas": bool(ficha.inscricoes_abertas),
         "locais": ficha.locais or [{}], "turmas": ficha.turmas or [{}],
         "pixel_codigo": ficha.pixel_codigo or "",
+        "dominio": ficha.dominio or "",
         "emojis": ficha.emojis,
     }
 
@@ -1661,7 +1728,11 @@ def editar_ficha(fid):
         return render_editor(ficha_para_form(ficha), ficha=ficha)
     fd = ler_formulario_editor(request)
     fd["pixel_codigo"] = request.form.get("pixel_codigo", "").strip()
+    fd["dominio"] = normalizar_dominio(request.form.get("dominio", ""))
     erros = validar_editor(fd, ficha_atual=ficha)
+    erro_dom = validar_dominio(fd["dominio"], ficha)
+    if erro_dom:
+        erros["dominio"] = erro_dom
     if len(fd["pixel_codigo"]) > MAX_PIXEL:
         erros["pixel_codigo"] = f"Código muito grande (máximo {MAX_PIXEL // 1000} mil caracteres)."
     try:
@@ -1677,6 +1748,8 @@ def editar_ficha(fid):
 
     aplicar_na_ficha(ficha, fd)
     ficha.pixel_codigo = fd["pixel_codigo"] or None
+    ficha.dominio = fd["dominio"] or None
+    _DOMINIOS.clear()
     for n, novo in ((1, logo1), (2, logo2)):
         if novo:
             setattr(ficha, f"logo{n}", novo[0])
@@ -1717,7 +1790,7 @@ def detalhe_ficha(fid):
                            qr_publico=url_for("qrcode_publico", slug=ficha.slug, _external=True),
                            tem_link_publico=bool(link_publico(ficha.projeto)),
                            email_servico=email_conta_servico(),
-                           link=url_for("ficha_publica", slug=ficha.slug, _external=True))
+                           link=link_ficha(ficha), link_padrao=url_for("ficha_publica", slug=ficha.slug, _external=True))
 
 
 @app.route("/painel/fichas/<int:fid>/status", methods=["POST"])
@@ -1746,8 +1819,15 @@ def links_publicos_ficha(ficha):
             url_for("leads_compartilhado", token=c.token, aba="filtradas", ficha=ficha.id, _external=True))
 
 
+def link_ficha(ficha):
+    """Endereço público da ficha: o domínio próprio (se tiver) ou o link padrão da plataforma."""
+    if ficha.dominio:
+        return f"https://{ficha.dominio}/"
+    return url_for("ficha_publica", slug=ficha.slug, _external=True)
+
+
 def mensagem_pronta(ficha):
-    link = url_for("ficha_publica", slug=ficha.slug, _external=True)
+    link = link_ficha(ficha)
     partes = [f"Segue o link da ficha ( {ficha.nome_projeto.upper()} ):", "", f"FICHA: {link}"]
     dash, lista = links_publicos_ficha(ficha)
     if dash:
@@ -1852,7 +1932,7 @@ def _resposta_qrcode(ficha):
     import qrcode
     from qrcode.image.pure import PyPNGImage
     qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=3)
-    qr.add_data(url_for("ficha_publica", slug=ficha.slug, _external=True))
+    qr.add_data(link_ficha(ficha))
     qr.make(fit=True)
     buf = io.BytesIO()
     qr.make_image(image_factory=PyPNGImage).save(buf)
@@ -2020,7 +2100,8 @@ def base_leads(pr, f):
 
 
 def query_leads(pr, f):
-    return base_leads(pr, f).order_by(Inscricao.criado_em.desc(), Inscricao.id.desc())
+    """INSCRIÇÕES: por data de envio, da primeira para a última (igual à planilha)."""
+    return base_leads(pr, f).order_by(Inscricao.criado_em.asc(), Inscricao.id.asc())
 
 
 def q_unicos(base):
@@ -2091,7 +2172,14 @@ def paginar(q, por_pagina=POR_PAGINA):
         pag = max(1, int(request.args.get("pag", 1)))
     except ValueError:
         pag = 1
-    total = q.order_by(None).count()
+    total = None
+    if request.args.get("parcial") == "1":     # rolagem infinita: o total já veio da 1ª página
+        try:
+            total = max(0, int(request.args.get("total", "")))
+        except ValueError:
+            total = None
+    if total is None:
+        total = q.order_by(None).count()
     paginas = max(1, -(-total // por_pagina))
     pag = min(pag, paginas)
     itens = q.limit(por_pagina).offset((pag - 1) * por_pagina).all()
@@ -2684,7 +2772,7 @@ def lead_externo(pr, bruto, mapa, momento, origem):
         if c in dados:
             dados[c] = _ler_dia(dados[c])
     criado = _ler_data(dados.pop("data", "")) or momento
-    protocolo = dados.pop("protocolo", "")[:40] or ("EXT-" + momento.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:8].upper())
+    protocolo = dados.pop("protocolo", "")[:40] or ("EXT-" + momento.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:12].upper())
     bools = {c: _sim(dados.pop(c)) for c in CAMPOS_SIM_NAO if c in dados}
     for chave, _n, tam, _e in COLUNAS_API:
         if tam and chave in dados:
@@ -3444,7 +3532,7 @@ def ficha_confirmacao(slug):
     conf = session.get(f"conf:{slug}")
     if not conf:
         return redirect(url_for("ficha_publica", slug=slug))
-    link = url_for("ficha_publica", slug=slug, _external=True)
+    link = link_ficha(ficha)
     msg = f"Acabei de me inscrever em uma oportunidade de qualificação profissional. Confira aqui: {link}"
     return render_template("ficha_confirmacao.html", ficha=ficha, pal=montar_paleta(ficha.cor),
                            conf=conf, whatsapp_url=f"https://wa.me/?text={quote(msg)}",
