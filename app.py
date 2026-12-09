@@ -3258,6 +3258,18 @@ def marcar_em_lote(pr):
              ("ficha", "curso", "turma", "local", "obs", "mtr", "em_turma", "alocada", "bairro", "de", "ate", "q", "acesso")}
         _memoria_consultas()
         ids_q = q_unicos(base_leads(pr, f)).order_by(None).with_entities(Inscricao.id)
+        try:      # "da linha X até a linha Y" (na ordem da tabela: Data Envio da primeira para a última)
+            de_l = max(1, int(fm.get("de_linha") or 1))
+            ate_l = int(fm.get("ate_linha")) if fm.get("ate_linha") else None
+        except ValueError:
+            return {"ok": False, "erro": "Linhas inválidas."}, 400
+        if de_l > 1 or ate_l:
+            if ate_l is not None and ate_l < de_l:
+                return {"ok": False, "erro": "A linha final precisa ser maior que a inicial."}, 400
+            ids_q = ordem_planilha(q_unicos(base_leads(pr, f))).with_entities(Inscricao.id).offset(de_l - 1)
+            if ate_l:
+                ids_q = ids_q.limit(ate_l - de_l + 1)
+            ids_q = db.session.query(ids_q.subquery().c[0])
         alvo = Inscricao.query.filter(Inscricao.id.in_(ids_q.scalar_subquery()))
     else:
         try:
