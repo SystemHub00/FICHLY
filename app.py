@@ -136,7 +136,13 @@ COURSE_EMOJIS = [
 BADGE_EMOJIS = ["✨", "🏆", "🎓", "📚"]
 
 
-def emoji_do_curso(nome):
+def chave_curso(nome):
+    return re.sub(r"\s+", " ", (nome or "").strip().lower())
+
+
+def emoji_do_curso(nome, escolhidos=None):
+    if escolhidos and escolhidos.get(chave_curso(nome)):
+        return escolhidos[chave_curso(nome)]
     baixo = (nome or "").lower()
     for chave, emoji in COURSE_EMOJIS:
         if chave in baixo:
@@ -255,6 +261,7 @@ class Ficha(db.Model):
 
     locais_json = db.Column(db.Text, default="[]")
     turmas_json = db.Column(db.Text, default="[]")
+    emojis_json = db.Column(db.Text)              # {"curso (minúsculo)": "💅"} — emoji escolhido p/ cada curso
 
     logo1 = db.Column(db.LargeBinary)
     logo1_mime = db.Column(db.String(60))
@@ -279,6 +286,14 @@ class Ficha(db.Model):
     @locais.setter
     def locais(self, valor):
         self.locais_json = json.dumps(valor, ensure_ascii=False)
+
+    @property
+    def emojis(self):
+        try:
+            m = json.loads(self.emojis_json or "{}")
+            return {k: v for k, v in m.items() if isinstance(v, str) and v}
+        except ValueError:
+            return {}
 
     @property
     def turmas(self):
@@ -387,6 +402,7 @@ MIGRACOES = [
     ("inscricoes", "unico", "BOOLEAN"),
     ("projetos", "vagas_cursos_json", "TEXT"),
     ("fichas", "pixel_codigo", "TEXT"),
+    ("fichas", "emojis_json", "TEXT"),
     ("projetos", "api_token", "VARCHAR(48)"),
     ("projetos", "api_mapa_json", "TEXT"),
     ("projetos", "api_ultimo_em", "TIMESTAMP"),
@@ -953,11 +969,11 @@ def montar_opcoes(ficha, incluir_encerradas=False):
     return opcoes
 
 
-def agrupar_por_curso(opcoes):
+def agrupar_por_curso(opcoes, escolhidos=None):
     grupos = OrderedDict()
     for op in opcoes:
         grupos.setdefault(op["curso"], []).append(op)
-    return [{"curso": c, "emoji": emoji_do_curso(c), "turmas": ts} for c, ts in grupos.items()]
+    return [{"curso": c, "emoji": emoji_do_curso(c, escolhidos), "turmas": ts} for c, ts in grupos.items()]
 
 
 def opcao_por_id(ficha, opcao_id):
@@ -1091,6 +1107,7 @@ def ficha_para_form(ficha):
         "inscricoes_abertas": bool(ficha.inscricoes_abertas),
         "locais": ficha.locais or [{}], "turmas": ficha.turmas or [{}],
         "pixel_codigo": ficha.pixel_codigo or "",
+        "emojis": ficha.emojis,
     }
 
 
@@ -1127,6 +1144,8 @@ def ler_formulario_editor(req):
     total = len(colunas["curso"])
     fd["turmas"] = [{c: (colunas[c][i] if i < len(colunas[c]) else "") for c in campos}
                     for i in range(total)]
+    cursos_emoji, valores_emoji = lista("emoji_curso[]"), lista("emoji_valor[]")
+    fd["emojis"] = {chave_curso(c): v[:16] for c, v in zip(cursos_emoji, valores_emoji) if c and v}
     return fd
 
 
@@ -1238,6 +1257,9 @@ def aplicar_na_ficha(ficha, fd):
     ficha.gid_dashboard = (extrair_gid(fd.get("aba_dashboard")) or None) if ficha.planilha_id else None
     ficha.gid_leads = (extrair_gid(fd.get("aba_leads")) or None) if ficha.planilha_id else None
     ficha.cor = fd["cor_ficha"].lower()
+    cursos_ficha = {chave_curso(t.get("curso")) for t in fd["turmas"]}
+    ficha.emojis_json = json.dumps({k: v for k, v in (fd.get("emojis") or {}).items() if k in cursos_ficha},
+                                   ensure_ascii=False) or None
     ficha.idade_minima = int(fd["idade_minima"] or 0)
     ficha.restringir_email = fd["restringir_email"]
     ficha.inscricoes_abertas = fd["inscricoes_abertas"]
@@ -1281,7 +1303,7 @@ def render_editor(fd, ficha=None, erros=None, aviso_logo=False, externo=None):
     return render_template(
         "editor.html", fd=fd, ficha=ficha, erros=erros or {}, max_mb=MAX_LOGO_MB, externo=externo,
         base_template="base_externo.html" if externo else "base.html",
-        aviso_logo=aviso_logo, email_servico=email_conta_servico(),
+        aviso_logo=aviso_logo, email_servico=email_conta_servico(), emoji_auto=COURSE_EMOJIS,
         projetos=Projeto.query.order_by(Projeto.nome).all(),
         link_base=url_for("ficha_publica", slug="x", _external=True)[:-1],
     )
@@ -2182,7 +2204,7 @@ def montar_dashboard(pr, f, turmas):
         if (fim - d).days > 180:
             d = fim - timedelta(days=180)
         while d <= fim:
-            serie.append((d.strftime("%d/%m"), dias.get(d.isoformat(), 0)))
+            serie.append((d.isoformat(), dias.get(d.isoformat(), 0)))
             d += timedelta(days=1)
 
     faixas = {}
@@ -2198,9 +2220,11 @@ def montar_dashboard(pr, f, turmas):
         v, m = vagas.get(curso, 0), mtr_curso.get(curso, 0)
         vagas_tab.append({"curso": curso, "vagas": v, "mtr": m, "ok": bool(v) and m >= v,
                           "pct": min(100, round(m * 100 / v)) if v else 0})
+    tot = res["total"] or 0
+    pct_ = lambda n: (n * 100 / tot) if tot else 0
     return {
-        "kpis": [("Leads de Hoje", res["hoje"]), ("Total de Inscrições", res["total"]),
-                 ("Mrt em Sistema", res["mtr"]), ("Alunos em Turma", res["em_turma"])],
+        "kpis": [("Leads de Hoje", res["hoje"], "📥", None), ("Total de Inscrições", res["total"], "🧾", None),
+                 ("Mrt em Sistema", res["mtr"], "🎓", pct_(res["mtr"])), ("Alunos em Turma", res["em_turma"], "🏫", pct_(res["em_turma"]))],
         "por_dia": serie,
         "max_dia": max([v for _, v in serie] or [1]) or 1,
         "turmas": _pizza(ordenar(pares("alocada"), top=9, vazio="Sem turma")),
@@ -2297,19 +2321,21 @@ def render_leads(pr, comp=None):
         link_csv = lambda **kw: url_for("leads_compartilhado_csv", token=comp.token, **kw)
         link_lead = lambda iid: url_for("atualizar_lead_compartilhado", token=comp.token, iid=iid)
         link_nova_obs = url_for("nova_obs_compartilhado", token=comp.token)
+        link_lote = url_for("marcar_lote_compartilhado", token=comp.token)
         pode_editar = comp.permissao == "editar"
     else:
         link_leads = lambda **kw: url_for("controle_leads", pid=pr.id, **kw)
         link_csv = lambda **kw: url_for("exportar_leads_csv", pid=pr.id, **kw)
         link_lead = lambda iid: url_for("atualizar_lead", pid=pr.id, iid=iid)
         link_nova_obs = url_for("nova_obs", pid=pr.id)
+        link_lote = url_for("marcar_lote", pid=pr.id)
         pode_editar = True
     ctx = dict(pr=pr, aba=aba, abas=ABAS_LEADS, f=f, fichas=fichas, cursos=cursos,
                locais=distintos(Inscricao.local), alocadas=distintos(Inscricao.turma), obs_opcoes=pr.obs_opcoes,
                turmas=sorted(turmas.items(), key=lambda kv: kv[1]["turma"]),
                total=em_cache(pr.id, "total", chave_f, lambda: base.order_by(None).count()), filtros_ativos=any(f.values()), comp=comp,
                link_leads=link_leads, link_csv=link_csv, link_lead=link_lead, pode_editar=pode_editar,
-               link_nova_obs=link_nova_obs, generos=GENEROS, pag=None, fp=f, base_template="base_externo.html" if comp else "base.html",
+               link_nova_obs=link_nova_obs, link_lote=link_lote, generos=GENEROS, pag=None, fp=f, base_template="base_externo.html" if comp else "base.html",
                publico=None if comp else link_publico(pr), cores_dashboard=CORES_DASHBOARD,
                status_turma_legenda=list(STATUS_TURMA.items()), status_turma_legenda_d=STATUS_TURMA)
     if ctx["publico"]:
@@ -3129,6 +3155,51 @@ def leads_compartilhado(token):
     return render_leads(c.projeto, comp=c)
 
 
+CAMPOS_LOTE = ("em_turma", "mtr")
+
+
+def marcar_em_lote(pr):
+    """Marca/desmarca EM TURMA ou MTR de várias linhas de Matrículas de uma vez
+    (as selecionadas, ou todas as que batem com os filtros)."""
+    fm = request.form
+    campo, valor = fm.get("campo"), fm.get("valor") in ("1", "true", "on", "sim")
+    if campo not in CAMPOS_LOTE:
+        return {"ok": False, "erro": "Campo inválido."}, 400
+    if fm.get("todos") == "1":
+        f = {k: fm.get(f"f_{k}", "").strip() for k in
+             ("ficha", "curso", "turma", "local", "obs", "mtr", "em_turma", "alocada", "bairro", "de", "ate", "q", "acesso")}
+        _memoria_consultas()
+        ids_q = q_unicos(base_leads(pr, f)).order_by(None).with_entities(Inscricao.id)
+        alvo = Inscricao.query.filter(Inscricao.id.in_(ids_q.scalar_subquery()))
+    else:
+        try:
+            ids = [int(x) for x in fm.get("ids", "").split(",") if x.strip()][:5000]
+        except ValueError:
+            return {"ok": False, "erro": "Seleção inválida."}, 400
+        if not ids:
+            return {"ok": False, "erro": "Nenhuma linha selecionada."}, 400
+        alvo = Inscricao.query.filter(Inscricao.id.in_(ids))
+    n = (alvo.filter(Inscricao.projeto_id == pr.id)
+         .update({getattr(Inscricao, campo): valor, Inscricao.status_em: agora()}, synchronize_session=False))
+    db.session.commit()
+    invalidar_cache(pr.id)
+    return {"ok": True, "alterados": n}
+
+
+@app.route("/p/<int:pid>/leads/lote", methods=["POST"])
+@login_required
+def marcar_lote(pid):
+    return marcar_em_lote(projeto_ou_404(pid))
+
+
+@app.route("/c/<token>/leads/lote", methods=["POST"])
+def marcar_lote_compartilhado(token):
+    c = compartilhamento_ou_404(token)
+    if c.permissao != "editar":
+        abort(403)
+    return marcar_em_lote(c.projeto)
+
+
 @app.route("/c/<token>/leads/<int:iid>", methods=["POST"])
 def atualizar_lead_compartilhado(token, iid):
     c = compartilhamento_ou_404(token)
@@ -3253,7 +3324,7 @@ def render_ficha(ficha, etapa, form=None, erro=None):
     return render_template(
         "ficha.html", ficha=ficha, pal=montar_paleta(ficha.cor), etapa=etapa,
         progresso=PROGRESSO.get(etapa, 5), form=form or {}, erro=erro,
-        opcoes=opcoes, grupos=agrupar_por_curso(opcoes), generos=GENEROS,
+        opcoes=opcoes, grupos=agrupar_por_curso(opcoes, ficha.emojis), generos=GENEROS,
         como_conheceu_opcoes=COMO_CONHECEU_OPCOES,
         badges=[(BADGE_EMOJIS[i % len(BADGE_EMOJIS)], b) for i, b in enumerate(bens[:3])],
         beneficios_texto=" • ".join(bens),
