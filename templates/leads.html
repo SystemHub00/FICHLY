@@ -696,22 +696,70 @@ document.addEventListener('mouseover', e => {
 document.querySelectorAll('.tabela-navegavel').forEach(tabela => {
     const corpo = tabela.tBodies[0]; if (!corpo) return;
     corpo.querySelectorAll('td').forEach(td => td.tabIndex = -1);
-    let atual = null;
+    let atual = null, ancora = null;       // ancora: início da faixa selecionada (Shift + setas / Shift + clique)
     const editavel = td => td.querySelector('select:not([disabled]), input[type=text]:not([readonly])');
     const caixa = td => td.querySelector('input[type=checkbox]:not([disabled])');
-    function marcar(td){
+    function marcar(td, estender){
         if (atual) atual.classList.remove('cel-ativa');
+        if (!estender || !ancora) ancora = td;
         atual = td; td.classList.add('cel-ativa');
+        pintarFaixa();
     }
-    function selecionar(td){
+    /* ── Copiar (Ctrl + C) — uma célula ou uma faixa, pronto para colar no Excel/Sheets ── */
+    function faixa(){
+        if (!atual || !ancora) return null;
+        const l1 = Math.min(ancora.parentElement.sectionRowIndex, atual.parentElement.sectionRowIndex);
+        const l2 = Math.max(ancora.parentElement.sectionRowIndex, atual.parentElement.sectionRowIndex);
+        const c1 = Math.min(ancora.cellIndex, atual.cellIndex), c2 = Math.max(ancora.cellIndex, atual.cellIndex);
+        return {l1, l2, c1, c2};
+    }
+    function pintarFaixa(){
+        tabela.querySelectorAll('td.cel-faixa').forEach(x => x.classList.remove('cel-faixa'));
+        const f = faixa(); if (!f || (f.l1 === f.l2 && f.c1 === f.c2)) return;
+        for (let l = f.l1; l <= f.l2; l++) for (let c = f.c1; c <= f.c2; c++) {
+            const x = corpo.rows[l] && corpo.rows[l].cells[c]; if (x) x.classList.add('cel-faixa');
+        }
+    }
+    function textoCelula(td){
+        if (td.classList.contains('col-sel')) return null;          // coluna de seleção não entra
+        const sel = td.querySelector('select');
+        if (sel) { const o = sel.options[sel.selectedIndex]; return o && o.value && o.value !== '__nova__' ? o.textContent.trim() : ''; }
+        const cb = td.querySelector('input[type=checkbox]');
+        if (cb && !td.innerText.trim()) return cb.checked ? 'VERDADEIRO' : 'FALSO';
+        const inp = td.querySelector('input[type=text]');
+        if (inp) return inp.value.trim();
+        return td.innerText.replace(/\s*\n\s*/g, ' ').trim();
+    }
+    async function copiar(){
+        const f = faixa(); if (!f) return;
+        const linhas = [];
+        for (let l = f.l1; l <= f.l2; l++) {
+            const cols = [];
+            for (let c = f.c1; c <= f.c2; c++) {
+                const x = corpo.rows[l] && corpo.rows[l].cells[c]; if (!x) continue;
+                const v = textoCelula(x); if (v !== null) cols.push(v.replace(/\t/g, ' '));
+            }
+            linhas.push(cols.join('\t'));
+        }
+        const texto = linhas.join('\n');
+        try { await navigator.clipboard.writeText(texto); }
+        catch (e) {      // navegador sem permissão: plano B
+            const ta = document.createElement('textarea'); ta.value = texto; ta.style.position = 'fixed'; ta.style.opacity = '0';
+            document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); if (atual) atual.focus({preventScroll: true});
+        }
+        const qtd = (f.l2 - f.l1 + 1) * (f.c2 - f.c1 + 1);
+        avisoCopiado(qtd > 1 ? `${qtd} células copiadas` : 'Copiado');
+        tabela.querySelectorAll('td.cel-ativa, td.cel-faixa').forEach(x => { x.classList.add('cel-copiada'); setTimeout(() => x.classList.remove('cel-copiada'), 600); });
+    }
+    function selecionar(td, estender){
         if (!td) return;
-        marcar(td); td.focus({preventScroll: true});
+        marcar(td, estender); td.focus({preventScroll: true});
         td.scrollIntoView({block: 'nearest', inline: 'nearest'});
     }
-    function mover(dl, dc){
+    function mover(dl, dc, estender){
         if (!atual) return selecionar(corpo.rows[0] && corpo.rows[0].cells[0]);
         const linha = corpo.rows[atual.parentElement.sectionRowIndex + dl];
-        if (linha) selecionar(linha.cells[Math.min(Math.max(atual.cellIndex + dc, 0), linha.cells.length - 1)]);
+        if (linha) selecionar(linha.cells[Math.min(Math.max(atual.cellIndex + dc, 0), linha.cells.length - 1)], estender);
     }
     function editarDado(td, texto){
         if (td.querySelector('.cel-campo')) return;
@@ -774,12 +822,21 @@ document.querySelectorAll('.tabela-navegavel').forEach(tabela => {
         setTimeout(() => { if (document.activeElement === e.target) { marcar(td); td.focus({preventScroll: true}); } }, 0);
     });
     tabela.addEventListener('dblclick', e => { const td = e.target.closest('tbody td'); if (td && td.dataset.campo) editarDado(td); });
-    tabela.addEventListener('mousedown', e => { const td = e.target.closest('tbody td'); if (td) marcar(td); });
+    tabela.addEventListener('mousedown', e => {
+        const td = e.target.closest('tbody td'); if (!td) return;
+        if (e.shiftKey && atual && !e.target.matches('input, select')) { e.preventDefault(); marcar(td, true); td.focus({preventScroll: true}); }
+        else marcar(td);
+    });
     tabela.addEventListener('focusin', e => { const td = e.target.closest('tbody td'); if (td && td !== atual) marcar(td); });
     tabela.addEventListener('keydown', e => {
         const td = e.target.closest('tbody td'); if (!td) return;
         const setas = {ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1]};
         if (e.target.classList.contains('cel-campo')) return;   // a célula em edição cuida das teclas
+        if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C') && !e.target.matches('input[type=text]')) {
+            const s = window.getSelection();
+            if (s && String(s).trim() && !tabela.querySelector('td.cel-faixa')) return;   // texto selecionado com o mouse: cópia normal
+            e.preventDefault(); copiar(); return;
+        }
         const emEdicao = e.target.matches('select, input[type=text]');
         if (emEdicao) {
             if (e.key === 'Escape') { e.preventDefault(); selecionar(td); }
@@ -789,7 +846,7 @@ document.querySelectorAll('.tabela-navegavel').forEach(tabela => {
             }
             return;   // dentro da edição, ← → movem o cursor do texto e ↑ ↓ escolhem na lista
         }
-        if (setas[e.key]) { e.preventDefault(); mover(...setas[e.key]); }
+        if (setas[e.key]) { e.preventDefault(); mover(...setas[e.key], e.shiftKey); }
         else if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); editar(td); }
         else if (e.key === ' ' && caixa(td)) { e.preventDefault(); caixa(td).click(); }
         else if (e.key === 'Tab') { e.preventDefault(); mover(0, e.shiftKey ? -1 : 1); }
@@ -801,6 +858,12 @@ document.querySelectorAll('.tabela-navegavel').forEach(tabela => {
     });
 });
 
+function avisoCopiado(txt){
+    let a = document.getElementById('aviso-copiado');
+    if (!a) { a = document.createElement('div'); a.id = 'aviso-copiado'; document.body.appendChild(a); }
+    a.textContent = '📋 ' + txt; a.classList.add('visivel');
+    clearTimeout(a._t); a._t = setTimeout(() => a.classList.remove('visivel'), 1400);
+}
 document.querySelectorAll('.rolar-fim').forEach(el => el.scrollLeft = el.scrollWidth);   // mostra os dias mais recentes
 function enviarAcesso(a){
     const tr = a.closest('tr');
