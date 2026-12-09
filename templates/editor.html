@@ -307,6 +307,30 @@
             {% else %}<div class="helper">Para tirar o pixel, apague o código e salve. Pode colar mais de um pixel, um embaixo do outro.</div>{% endif %}
         </div>
     </div>
+
+    <!-- BLOCO 6: DOMÍNIO PRÓPRIO (só depois que a ficha existe) -->
+    <div class="form-card" style="margin-top:24px;">
+        <div class="card-title"><span class="step-badge">6</span> Domínio próprio</div>
+        <p class="card-desc">Use um domínio que você já tem para abrir esta ficha (ex.: <strong>inscricoes.seusite.com.br</strong>).
+            O link de sempre ({{ request.host }}/f/{{ ficha.slug }}) continua funcionando.</p>
+        <div class="field full {% if erros.get('dominio') %}error{% endif %}">
+            <label for="dominio">Domínio <span style="font-weight:400;color:var(--muted)">(opcional)</span></label>
+            <input type="text" id="dominio" name="dominio" maxlength="253" autocomplete="off" spellcheck="false"
+                   placeholder="inscricoes.seusite.com.br" value="{{ fd.get('dominio','') }}">
+            {% if erros.get('dominio') %}<span class="error-text">{{ erros['dominio'] }}</span>
+            {% else %}<div class="helper">Para voltar ao link padrão, apague o domínio e salve.</div>{% endif %}
+        </div>
+        <details class="dominio-passos">
+            <summary>Como ligar o domínio (2 passos, uma vez só)</summary>
+            <ol>
+                <li><strong>No Render:</strong> abra o serviço da Fichly → <em>Settings</em> → <em>Custom Domains</em> → <em>Add Custom Domain</em> e digite o mesmo domínio daqui.
+                    O Render mostra o registro de DNS que precisa ser criado.</li>
+                <li><strong>Onde o domínio foi comprado</strong> (Registro.br, Hostinger, GoDaddy, Cloudflare…): crie o registro que o Render mostrou.
+                    Para subdomínio (inscricoes.seusite.com.br) normalmente é um <em>CNAME</em> apontando para <strong>{{ request.host.split(':')[0] if 'onrender.com' in request.host else 'seu-app.onrender.com' }}</strong>.</li>
+            </ol>
+            <p class="helper">A propagação do DNS pode levar de alguns minutos a algumas horas. O certificado (https) o Render gera sozinho.</p>
+        </details>
+    </div>
     {% endif %}
 
     <div class="form-card" style="margin-top:24px;">
