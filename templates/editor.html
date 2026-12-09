@@ -284,6 +284,12 @@
         </div>
         <button type="button" class="add-btn" style="margin-top:16px;" onclick="addTurma()">+ Adicionar turma</button>
         {% if erros.get('turmas') %}<span class="error-text" style="margin-top:8px;">{{ erros['turmas'] }}</span>{% endif %}
+
+        <div class="emoji-cursos">
+            <div class="emoji-cursos-titulo">Emoji de cada curso <span>aparece ao lado do nome do curso na ficha</span></div>
+            <div id="emoji-cursos-lista" class="emoji-cursos-lista"></div>
+            <div id="emoji-cursos-vazio" class="helper">Digite o nome do curso nas turmas acima para escolher o emoji.</div>
+        </div>
     </div>
 
     {% if ficha and not externo %}
@@ -474,6 +480,57 @@ function renumber(){
     document.querySelectorAll('[data-local]').forEach((el,i) => el.querySelector('.turma-num').textContent = 'Local '+(i+1));
     document.querySelectorAll('[data-turma]').forEach((el,i) => el.querySelector('.turma-num').textContent = 'Turma '+(i+1));
 }
+/* ── Emoji de cada curso ───────────────────────────── */
+const EMOJI_AUTO = {{ emoji_auto|tojson }};
+const EMOJI_ESCOLHIDO = {{ (fd.get('emojis') or {})|tojson }};
+const EMOJI_OPCOES = ["🎓","📚","✏️","📝","💼","📄","🗂️","📊","💻","🖥️","🤖","📱","📷","🎬","🎨","🖌️","✂️","🧵","👗","💅","💄","💇","💈","✨","💌","🧖","💆","🍳","🧁","🍰","🍕","☕","🥗","🔧","🔩","⚡","🔌","🚗","🛵","🚚","📦","🏗️","🧱","🪚","🌱","🌻","🐾","⚽","🏃","💃","🎵","🎸","🎤","🗣️","🌎","🇺🇸","🧠","❤️","🩺","💊","🧸","👶","👵","🧹","🔑","🛡️","🏦","💰","🧮","📈","🛒","🤝","🏆","⭐","🚀"];
+function chaveCurso(n){ return (n||'').trim().toLowerCase().replace(/\s+/g,' '); }
+function emojiAuto(n){ const b=(n||'').toLowerCase(); for (const [k,e] of EMOJI_AUTO) if (b.includes(k)) return e; return '🎓'; }
+function montarEmojis(){
+    const lista = document.getElementById('emoji-cursos-lista'); if (!lista) return;
+    // guarda o que já foi escolhido na tela
+    lista.querySelectorAll('[data-curso]').forEach(el => {
+        const v = el.querySelector('[name="emoji_valor[]"]').value;
+        if (v) EMOJI_ESCOLHIDO[el.dataset.curso] = v; else delete EMOJI_ESCOLHIDO[el.dataset.curso];
+    });
+    const vistos = new Map();
+    document.querySelectorAll('[name="turma_curso[]"]').forEach(i => { const n=i.value.trim(); if (n && !vistos.has(chaveCurso(n))) vistos.set(chaveCurso(n), n); });
+    lista.innerHTML = '';
+    for (const [k, nome] of vistos) {
+        const esc = EMOJI_ESCOLHIDO[k] || '';
+        const div = document.createElement('div'); div.className='emoji-curso'; div.dataset.curso=k;
+        div.innerHTML = `<button type="button" class="emoji-botao" title="Trocar emoji" onclick="abrirEmojis(this)"><span class="emoji-atual"></span></button>
+            <span class="emoji-nome"></span><span class="emoji-auto-tag">${esc ? '' : 'automático'}</span>
+            <input type="hidden" name="emoji_curso[]"><input type="hidden" name="emoji_valor[]">
+            <div class="emoji-pop" hidden><div class="emoji-grade">${EMOJI_OPCOES.map(e=>`<button type="button" onclick="escolherEmoji(this,'${e}')">${e}</button>`).join('')}</div>
+            <div class="emoji-pop-rodape"><input type="text" maxlength="8" placeholder="Ou cole outro emoji" oninput="if(this.value.trim())escolherEmoji(this,this.value.trim(),true)">
+            <button type="button" class="emoji-auto-btn" onclick="escolherEmoji(this,'')">↺ Automático</button></div></div>`;
+        div.querySelector('.emoji-atual').textContent = esc || emojiAuto(nome);
+        div.querySelector('.emoji-nome').textContent = nome;
+        div.querySelector('[name="emoji_curso[]"]').value = nome;
+        div.querySelector('[name="emoji_valor[]"]').value = esc;
+        lista.appendChild(div);
+    }
+    document.getElementById('emoji-cursos-vazio').style.display = vistos.size ? 'none' : '';
+}
+function abrirEmojis(btn){
+    const pop = btn.parentElement.querySelector('.emoji-pop');
+    document.querySelectorAll('.emoji-pop').forEach(p => { if (p !== pop) p.hidden = true; });
+    pop.hidden = !pop.hidden;
+}
+function escolherEmoji(el, e, digitando){
+    const box = el.closest('.emoji-curso'), nome = box.querySelector('.emoji-nome').textContent;
+    box.querySelector('[name="emoji_valor[]"]').value = e;
+    box.querySelector('.emoji-atual').textContent = e || emojiAuto(nome);
+    box.querySelector('.emoji-auto-tag').textContent = e ? '' : 'automático';
+    if (e) EMOJI_ESCOLHIDO[box.dataset.curso] = e; else delete EMOJI_ESCOLHIDO[box.dataset.curso];
+    if (!digitando) box.querySelector('.emoji-pop').hidden = true;
+}
+document.addEventListener('click', e => { if (!e.target.closest('.emoji-curso')) document.querySelectorAll('.emoji-pop').forEach(p => p.hidden = true); });
+document.addEventListener('input', e => { if (e.target.name === 'turma_curso[]') montarEmojis(); });
+const _removeItemOrig = removeItem; removeItem = function(btn, type){ _removeItemOrig(btn, type); montarEmojis(); };
+montarEmojis();
+
 document.querySelectorAll('[name="turma_endereco[]"]').forEach(ea => {
     const sel = ea.closest('[data-turma]').querySelector('.local-select');
     const loc = getLocaisData()[parseInt(sel.value)];
