@@ -172,13 +172,29 @@
 
     {% if not leads %}{{ vazio() }}{% else %}
     {{ paginacao() }}
+    {% if pode_editar %}
+    <div class="lote-barra" id="lote-barra" data-total="{{ pag.total }}">
+        <span class="lote-conta"><strong id="lote-n">0</strong> selecionado(s)</span>
+        <button type="button" class="lote-todos" id="lote-todos" onclick="selecionarTodosFiltro()" hidden>
+            Selecionar todos os {{ pag.total|milhar }}{{ ' do filtro' if filtros_ativos }}</button>
+        <span class="lote-sep"></span>
+        <span class="lote-grupo"><span class="lote-rot">Em turma</span>
+            <button type="button" onclick="marcarLote('em_turma',1)">☑ Marcar</button><button type="button" onclick="marcarLote('em_turma',0)">☐ Desmarcar</button></span>
+        <span class="lote-grupo"><span class="lote-rot">MTR</span>
+            <button type="button" onclick="marcarLote('mtr',1)">☑ Marcar</button><button type="button" onclick="marcarLote('mtr',0)">☐ Desmarcar</button></span>
+        <button type="button" class="lote-limpar" onclick="limparSelecao()">✕</button>
+    </div>
+    <p class="card-desc tabela-desc">Selecione as linhas na 1ª coluna (Shift + clique seleciona um intervalo) e marque Em turma ou MTR de uma vez.
+        Shift + clique direto nas caixinhas de Em turma/MTR também copia a marcação para o intervalo.</p>
+    {% endif %}
     <div class="tabela-wrap"><table class="tabela-leads tabela-matriculas tabela-navegavel">
-        <thead><tr><th>OBS</th><th>DATA</th><th>NOME</th><th>EM TURMA</th><th>MTR</th><th>CPF</th><th>GÊNERO</th><th>CURSO</th>
+        <thead><tr>{% if pode_editar %}<th class="col-sel"><input type="checkbox" id="sel-pagina" title="Selecionar a página" onchange="selecionarPagina(this.checked)"></th>{% endif %}<th>OBS</th><th>DATA</th><th>NOME</th><th>EM TURMA</th><th>MTR</th><th>CPF</th><th>GÊNERO</th><th>CURSO</th>
             <th>WHATSAPP</th><th>CEP</th><th>EMAIL</th><th>LOCAL DO CURSO</th><th>DATA DE INÍCIO</th><th>HORÁRIO</th>
             <th>TURMA</th><th>Dias De Aula</th><th>NASCIMENTO</th></tr></thead>
         <tbody>
         {% for i in leads %}
         <tr class="{{ 'linha-erro' if (i.obs or '').upper().startswith('ERRO') }}">
+            {% if pode_editar %}<td class="col-sel"><input type="checkbox" class="sel-linha" value="{{ i.id }}"></td>{% endif %}
             <td>{{ sel_obs(i) }}</td><td class="nw">{{ i.criado_em.strftime('%d/%m/%Y') if i.criado_em }}</td>
             <td class="nw"><strong>{{ i.nome }}</strong></td>
             <td class="centro">{{ caixa(i, 'em_turma') }}</td><td class="centro">{{ caixa(i, 'mtr') }}</td>
@@ -308,12 +324,12 @@
 {% macro pct_br(v) %}{{ ('%.1f'|format(v)).replace('.', ',') }}%{% endmacro %}
 {% macro grafico_pizza(titulo, itens, espessura=34, cheia=False) %}
 <div class="dm-card">
-    <div class="dm-titulo">{{ titulo }}</div>
+    <div class="dm-titulo dm-titulo-esq">{{ titulo }}</div>
     {% if itens %}
     <div class="dm-pizza">
         <svg viewBox="-100 -100 200 200" class="dm-rosca" role="img" aria-label="{{ titulo }}">
-            {% for fz in rosca(itens, 92, 92 if cheia else espessura, dp.fatias) %}<path d="{{ fz.d }}" fill="{{ fz.cor }}" stroke="#fff" stroke-width="1.5" fill-rule="evenodd"><title>{{ fz.nome }}: {{ fz.v|milhar }} ({{ pct_br(fz.pct) }})</title></path>{% endfor %}
-            {% if not cheia %}<text x="0" y="7" text-anchor="middle" class="dm-rosca-centro">{{ itens|sum(attribute=1)|milhar }}</text>{% endif %}
+            {% for fz in rosca(itens, 92, 92 if cheia else espessura, dp.fatias) %}<path d="{{ fz.d }}" fill="{{ fz.cor }}" stroke="#fff" stroke-width="2.5" fill-rule="evenodd"><title>{{ fz.nome }}: {{ fz.v|milhar }} ({{ pct_br(fz.pct) }})</title></path>{% endfor %}
+            {% if not cheia %}<text x="0" y="4" text-anchor="middle" class="dm-rosca-centro">{{ itens|sum(attribute=1)|milhar }}</text><text x="0" y="22" text-anchor="middle" class="dm-rosca-sub">total</text>{% endif %}
         </svg>
         <ul class="dm-legenda">
             {% for fz in rosca(itens, cores=dp.fatias) %}<li><span class="leg-cor" style="background:{{ fz.cor }}"></span><span class="dm-leg-nome">{{ fz.nome }}</span><span class="dm-leg-pct">{{ fz.v|milhar }} · {{ pct_br(fz.pct) }}</span></li>{% endfor %}
@@ -347,15 +363,123 @@
     {% endif %}
     <div class="dm-faixa">DASHBOARD ACOMPANHAMENTO ( {{ pr.nome }} )</div>
 
-    <div class="dm-grade">
-        <!-- linha 1: números + cursos -->
-        <div class="dm-kpis">
-            {% for nome, valor in dash.kpis %}
-            <div class="dm-card dm-kpi"><div class="dm-kpi-nome">{{ nome }}</div><div class="dm-kpi-valor">{{ valor|milhar }}</div></div>
-            {% endfor %}
+    <!-- números -->
+    <div class="dm-kpis">
+        {% for nome, valor, icone, pct in dash.kpis %}
+        <div class="dm-card dm-kpi">
+            <div class="dm-kpi-topo"><span class="dm-kpi-icone">{{ icone }}</span><span class="dm-kpi-nome">{{ nome }}</span></div>
+            <div class="dm-kpi-valor">{{ valor|milhar }}</div>
+            {% if pct is not none %}<div class="dm-kpi-pct"><span class="dm-kpi-trilho"><span style="width:{{ [pct, 100]|min|round(1) }}%"></span></span>{{ pct_br(pct) }} do total</div>
+            {% else %}<div class="dm-kpi-pct dm-kpi-pct-vazio">&nbsp;</div>{% endif %}
         </div>
+        {% endfor %}
+    </div>
+
+    <!-- inscrições por data -->
+    <div class="dm-card dm-diario" id="dm-diario">
+        <div class="dm-diario-topo">
+            <div>
+                <div class="dm-titulo dm-titulo-esq">INSCRIÇÕES POR DATA</div>
+                <div class="dm-legenda-linha"><span><i class="dm-leg-barra"></i>Inscrições no dia</span><span><i class="dm-leg-barra dm-leg-fds"></i>Fim de semana</span><span><i class="dm-leg-linha"></i>Média de 7 dias</span></div>
+            </div>
+            <div class="dm-periodos" role="group" aria-label="Período">
+                <button type="button" data-dias="14">14 dias</button><button type="button" data-dias="30">30 dias</button>
+                <button type="button" data-dias="90">90 dias</button><button type="button" data-dias="0">Tudo</button>
+            </div>
+        </div>
+        {% if dash.por_dia %}
+        <div class="dm-diario-stats">
+            <div><span class="dm-st-nome">No período</span><strong id="st-total">–</strong></div>
+            <div><span class="dm-st-nome">Média por dia</span><strong id="st-media">–</strong></div>
+            <div><span class="dm-st-nome">Melhor dia</span><strong id="st-melhor">–</strong></div>
+            <div><span class="dm-st-nome">Últimos 7 dias</span><strong id="st-7">–</strong><span id="st-7d" class="dm-st-delta"></span></div>
+        </div>
+        <div class="dm-diario-grafico"><svg id="dm-diario-svg" role="img" aria-label="Inscrições por data"></svg><div class="dm-dica" id="dm-dica" hidden></div></div>
+        <details class="dm-diario-tabela"><summary>Ver em tabela</summary>
+            <table class="dm-tabela"><thead><tr><th>Data</th><th>Inscrições</th></tr></thead><tbody>
+            {% for d, v in dash.por_dia|reverse %}<tr><td>{{ d[8:10] }}/{{ d[5:7] }}/{{ d[:4] }}</td><td>{{ v|milhar }}</td></tr>{% endfor %}
+            </tbody></table></details>
+        <script>
+        (function(){
+            const SERIE = {{ dash.por_dia|tojson }}.map(([d, v]) => ({d, v}));
+            const COR = '{{ dp.cor }}', ESCURA = '{{ dp.escura }}';
+            const SEM = ['dom','seg','ter','qua','qui','sex','sáb'], MES = ['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'];
+            const box = document.getElementById('dm-diario'), svg = document.getElementById('dm-diario-svg'), dica = document.getElementById('dm-dica');
+            const fmt = n => n.toLocaleString('pt-BR'), fmt1 = n => n.toLocaleString('pt-BR', {maximumFractionDigits: 1});
+            const dt = s => new Date(s + 'T12:00:00');
+            SERIE.forEach((p, i) => { const j = SERIE.slice(Math.max(0, i - 6), i + 1); p.m = j.reduce((a, b) => a + b.v, 0) / j.length; });
+            let dias = SERIE.length > 45 ? 30 : 0;
+            function ticks(max){ const passo = [1,2,5,10,20,25,50,100,200,250,500,1000,2000,5000].find(p => max / p <= 4) || Math.ceil(max / 4);
+                const top = Math.max(passo, Math.ceil(max / passo) * passo); const r = []; for (let v = 0; v <= top; v += passo) r.push(v); return r; }
+            function desenhar(){
+                const dados = dias ? SERIE.slice(-dias) : SERIE;
+                const n = dados.length, W = Math.max(svg.parentElement.clientWidth, 320), H = 250;
+                const E = 40, D = 10, T = 22, B = 44, w = W - E - D, h = H - T - B;
+                const yt = ticks(Math.max(1, ...dados.map(p => Math.max(p.v, p.m)))), ymax = yt[yt.length - 1];
+                const passo = w / n, larg = Math.max(2, Math.min(34, passo * 0.68));
+                const X = i => E + passo * i + passo / 2, Y = v => T + h - (v / ymax) * h;
+                let s = '';
+                yt.forEach(v => { s += `<line x1="${E}" x2="${W - D}" y1="${Y(v)}" y2="${Y(v)}" class="dm-g"/><text x="${E - 8}" y="${Y(v) + 4}" class="dm-ey" text-anchor="end">${fmt(v)}</text>`; });
+                const imax = dados.reduce((m, p, i) => p.v > dados[m].v ? i : m, 0);
+                dados.forEach((p, i) => {
+                    const hh = (p.v / ymax) * h, x = X(i) - larg / 2, y = T + h - hh, r = Math.min(4, larg / 2, hh);
+                    const fds = [0, 6].includes(dt(p.d).getDay());
+                    if (hh > 0) s += `<path d="M${x},${T + h} V${y + r} Q${x},${y} ${x + r},${y} H${x + larg - r} Q${x + larg},${y} ${x + larg},${y + r} V${T + h} Z" class="dm-b${fds ? ' fds' : ''}" data-i="${i}"/>`;
+                });
+                s += `<path d="${dados.map((p, i) => (i ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y(p.m).toFixed(1)).join(' ')}" class="dm-l"/>`;
+                // rótulos só no melhor dia e no último
+                [imax, n - 1].filter((v, k, a) => a.indexOf(v) === k).forEach(i => { if (dados[i].v) s += `<text x="${X(i)}" y="${Y(dados[i].v) - 7}" class="dm-ev" text-anchor="middle">${fmt(dados[i].v)}</text>`; });
+                // eixo x: dd/mm espaçado + mês embaixo
+                const cada = Math.max(1, Math.ceil(46 / passo)); let mesAnt = -1;
+                dados.forEach((p, i) => {
+                    const d = dt(p.d);
+                    if ((n - 1 - i) % cada === 0) s += `<text x="${X(i)}" y="${T + h + 16}" class="dm-ex" text-anchor="middle">${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}</text>`;
+                    if (d.getMonth() !== mesAnt) { if (i) s += `<line x1="${X(i) - passo / 2}" x2="${X(i) - passo / 2}" y1="${T}" y2="${T + h + 30}" class="dm-mes-l"/>`;
+                        s += `<text x="${X(i) - passo / 2 + 4}" y="${T + h + 34}" class="dm-mes">${MES[d.getMonth()]} ${d.getFullYear()}</text>`; mesAnt = d.getMonth(); }
+                });
+                s += `<line x1="${E}" x2="${W - D}" y1="${T + h}" y2="${T + h}" class="dm-base"/><rect id="dm-guia" class="dm-guia" x="0" y="${T}" width="${passo}" height="${h}" visibility="hidden"/>`;
+                svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('height', H); svg.innerHTML = s;
+                svg.querySelector('#dm-guia').parentNode.insertBefore(svg.querySelector('#dm-guia'), svg.firstChild);
+                // dica ao passar o mouse
+                svg.onmousemove = ev => {
+                    const rc = svg.getBoundingClientRect(), xs = (ev.clientX - rc.left) * W / rc.width;
+                    const i = Math.floor((xs - E) / passo); if (i < 0 || i >= n) { svg.onmouseleave(); return; }
+                    const p = dados[i], d = dt(p.d), g = svg.querySelector('#dm-guia');
+                    g.setAttribute('x', E + passo * i); g.setAttribute('visibility', 'visible');
+                    svg.querySelectorAll('.dm-b.ativa').forEach(b => b.classList.remove('ativa'));
+                    const b = svg.querySelector(`.dm-b[data-i="${i}"]`); if (b) b.classList.add('ativa');
+                    dica.innerHTML = `<b>${SEM[d.getDay()]}, ${d.toLocaleDateString('pt-BR')}</b><span><i class="dm-leg-barra"></i>${fmt(p.v)} inscriç${p.v === 1 ? 'ão' : 'ões'}</span><span><i class="dm-leg-linha"></i>média 7 dias: ${fmt1(p.m)}</span>`;
+                    dica.hidden = false;
+                    const px = X(i) * rc.width / W; dica.style.left = Math.min(Math.max(px, 90), rc.width - 90) + 'px';
+                    dica.style.top = (Y(Math.max(p.v, p.m)) * rc.height / H - 8) + 'px';
+                };
+                svg.onmouseleave = () => { dica.hidden = true; const g = svg.querySelector('#dm-guia'); if (g) g.setAttribute('visibility', 'hidden'); svg.querySelectorAll('.dm-b.ativa').forEach(b => b.classList.remove('ativa')); };
+                // números do período
+                const total = dados.reduce((a, p) => a + p.v, 0), mel = dados[imax];
+                document.getElementById('st-total').textContent = fmt(total);
+                document.getElementById('st-media').textContent = fmt1(total / n);
+                document.getElementById('st-melhor').textContent = mel.v ? `${fmt(mel.v)} · ${dt(mel.d).toLocaleDateString('pt-BR', {day: '2-digit', month: '2-digit'})}` : '–';
+                const u7 = SERIE.slice(-7).reduce((a, p) => a + p.v, 0), a7 = SERIE.slice(-14, -7).reduce((a, p) => a + p.v, 0);
+                document.getElementById('st-7').textContent = fmt(u7);
+                const dl = document.getElementById('st-7d');
+                if (SERIE.length >= 14 && a7) { const pc = (u7 - a7) * 100 / a7; dl.textContent = `${pc >= 0 ? '▲' : '▼'} ${fmt1(Math.abs(pc))}% vs 7 anteriores`; dl.className = 'dm-st-delta ' + (pc >= 0 ? 'sobe' : 'desce'); }
+                else dl.textContent = '';
+                box.querySelectorAll('.dm-periodos button').forEach(bt => bt.classList.toggle('ativo', +bt.dataset.dias === dias));
+            }
+            box.querySelectorAll('.dm-periodos button').forEach(bt => {
+                if (+bt.dataset.dias && +bt.dataset.dias >= SERIE.length) bt.hidden = true;
+                bt.onclick = () => { dias = +bt.dataset.dias; desenhar(); };
+            });
+            desenhar();
+            let tm; window.addEventListener('resize', () => { clearTimeout(tm); tm = setTimeout(desenhar, 120); });
+        })();
+        </script>
+        {% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
+    </div>
+
+    <div class="dm-grade">
         <div class="dm-card">
-            <div class="dm-titulo">CURSOS ESCOLHIDOS</div>
+            <div class="dm-titulo dm-titulo-esq">CURSOS ESCOLHIDOS</div>
             {% if dash.cursos %}{% set mx = dash.cursos[0][1] %}
             <div class="dm-barras-h">
             {% for nome, v in dash.cursos %}
@@ -365,54 +489,26 @@
             </div>
             {% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
         </div>
-
-        <!-- linha 2: por data + turmas -->
-        <div class="dm-card">
-            <div class="dm-titulo">INSCRIÇÕES POR DATA</div>
-            {% if dash.por_dia %}
-            {% set n = dash.por_dia|length %}{% set W = [n * 22 + 46, 640]|max %}{% set H = 170 %}{% set mx = dash.max_dia %}
-            {% set larg = (W - 46) / n %}
-            <div style="overflow-x:auto;" class="rolar-fim">
-            <svg viewBox="0 0 {{ W }} {{ H + 62 }}" style="min-width:{{ W }}px;width:100%;" role="img" aria-label="Inscrições por data">
-                <defs><linearGradient id="ouro" x1="0" x2="1"><stop offset="0" stop-color="{{ dp.clara }}"/><stop offset=".55" stop-color="{{ dp.cor }}"/><stop offset="1" stop-color="{{ dp.escura }}"/></linearGradient></defs>
-                {% for g_ in [0, 0.25, 0.5, 0.75, 1] %}
-                <line x1="32" x2="{{ W - 4 }}" y1="{{ 14 + (1 - g_) * H }}" y2="{{ 14 + (1 - g_) * H }}" class="dm-grade-linha"/>
-                <text x="27" y="{{ 18 + (1 - g_) * H }}" class="dm-eixo" text-anchor="end">{{ (mx * g_)|round|int }}</text>
-                {% endfor %}
-                {% for d, v in dash.por_dia %}
-                {% set x = 38 + loop.index0 * larg %}{% set h = (v / mx) * H %}
-                <g><rect x="{{ x }}" y="{{ 14 + H - h }}" width="{{ [larg - 5, 3]|max }}" height="{{ [h, 0]|max }}" fill="url(#ouro)" stroke="{{ dp.escura }}" stroke-width=".6"/>
-                    <title>{{ d }}: {{ v }} inscriç{{ 'ões' if v != 1 else 'ão' }}</title></g>
-                {% if v and larg >= 14 %}<text x="{{ x + (larg - 5) / 2 }}" y="{{ 10 + H - h }}" class="dm-valor" text-anchor="middle">{{ v }}</text>{% endif %}
-                {% if larg >= 14 or loop.index0 % ((14 // larg)|int + 1) == 0 %}
-                <text transform="translate({{ x + (larg - 5) / 2 + 3 }},{{ H + 20 }}) rotate(-90)" class="dm-eixo" text-anchor="end">{{ d }}</text>{% endif %}
-                {% endfor %}
-            </svg>
-            </div>
-            {% else %}<p class="sub">Sem dados ainda.</p>{% endif %}
-        </div>
-        {{ grafico_pizza('TURMAS ESCOLHIDAS', dash.turmas, 40) }}
-
-        <!-- linha 3: local + sexo -->
-        {{ grafico_pizza('INSCRIÇÕES POR LOCAL', dash.locais, cheia=True) }}
-        {{ grafico_pizza('SEXO', dash.sexo, 40) }}
+        {{ grafico_pizza('TURMAS ESCOLHIDAS', dash.turmas, 26) }}
+        {{ grafico_pizza('INSCRIÇÕES POR LOCAL', dash.locais, 26) }}
+        {{ grafico_pizza('SEXO', dash.sexo, 26) }}
     </div>
 
     <!-- mais detalhes -->
     <div class="dm-sub">MAIS DETALHES</div>
     <div class="dm-grade-3">
         <div class="dm-card">
-            <div class="dm-titulo">VAGAS PREENCHIDAS</div>
+            <div class="dm-titulo dm-titulo-esq">VAGAS PREENCHIDAS</div>
             <table class="dm-tabela"><thead><tr><th>Cursos</th><th>Vagas</th><th>MTR</th><th></th></tr></thead><tbody>
             {% for v in dash.vagas %}
-            <tr><td>{{ v.curso }}</td><td>{{ v.vagas|milhar }}</td><td>{{ v.mtr|milhar }}</td><td class="centro" title="{{ v.pct }}%">{{ '✅' if v.ok else '❌' }}</td></tr>
+            <tr><td>{{ v.curso }}<span class="dm-vaga-trilho"><span style="width:{{ v.pct }}%"></span></span></td><td>{{ v.vagas|milhar }}</td><td>{{ v.mtr|milhar }}</td><td class="centro" title="{{ v.pct }}%">{{ '✅' if v.ok else '❌' }}</td></tr>
             {% else %}<tr><td colspan="4" class="sub">Sem cursos.</td></tr>{% endfor %}
             </tbody></table>
             <p class="dm-nota">Após preenchida a vaga, será sinalizado ✅</p>
         </div>
         {% for titulo, itens in dash.barras %}
         <div class="dm-card">
-            <div class="dm-titulo">{{ titulo|upper }}</div>
+            <div class="dm-titulo dm-titulo-esq">{{ titulo|upper }}</div>
             {% if itens %}{% set mx = itens|map(attribute=1)|max %}
             <div class="dm-barras-h">
             {% for nome, v in itens %}
@@ -639,6 +735,79 @@ function enviarAcesso(a){
     const msg = `Olá, ${a.dataset.nome}! 👋\nSeu acesso ao Portal do Aluno (AVA) está pronto:\n\n📱 Login: ${lg}\n🔑 Senha: ${sn}\n\nQualquer dúvida é só chamar.`;
     a.href = `https://wa.me/55${a.dataset.tel}?text=${encodeURIComponent(msg)}`;
     return true;
+}
+
+/* ── Matrículas: marcar vários de uma vez ───────────── */
+const LOTE_URL = '{{ link_lote }}';
+const FILTROS = {{ f|tojson }};
+let loteTodos = false, ultimaSel = null, ultimaCaixa = {};
+function linhasSel(){ return [...document.querySelectorAll('.sel-linha')]; }
+function atualizarBarra(){
+    const barra = document.getElementById('lote-barra'); if (!barra) return;
+    const marcadas = linhasSel().filter(c => c.checked);
+    const total = +barra.dataset.total;
+    document.getElementById('lote-n').textContent = loteTodos ? total.toLocaleString('pt-BR') : marcadas.length;
+    barra.classList.toggle('ativa', loteTodos || marcadas.length > 0);
+    const todasPag = marcadas.length && marcadas.length === linhasSel().length;
+    document.getElementById('lote-todos').hidden = loteTodos || !todasPag || total <= linhasSel().length;
+    const sp = document.getElementById('sel-pagina'); if (sp) { sp.checked = todasPag; sp.indeterminate = !todasPag && marcadas.length > 0; }
+    marcadas.forEach(c => c.closest('tr').classList.add('selecionada'));
+    linhasSel().filter(c => !c.checked).forEach(c => c.closest('tr').classList.remove('selecionada'));
+}
+function selecionarPagina(v){ loteTodos = false; linhasSel().forEach(c => c.checked = v); atualizarBarra(); }
+function selecionarTodosFiltro(){ loteTodos = true; linhasSel().forEach(c => c.checked = true); atualizarBarra(); }
+function limparSelecao(){ selecionarPagina(false); }
+document.addEventListener('click', e => {
+    const c = e.target;
+    if (c.classList && c.classList.contains('sel-linha')) {
+        const todas = linhasSel(), i = todas.indexOf(c);
+        if (e.shiftKey && ultimaSel !== null) {
+            const [a, b] = [Math.min(i, ultimaSel), Math.max(i, ultimaSel)];
+            for (let k = a; k <= b; k++) todas[k].checked = c.checked;
+        }
+        ultimaSel = i; if (!c.checked) loteTodos = false; atualizarBarra();
+    }
+    if (c.classList && c.classList.contains('caixa') && c.closest('.tabela-matriculas') && ['em_turma','mtr'].includes(c.dataset.campo)) {
+        const col = [...document.querySelectorAll(`.tabela-matriculas .caixa[data-campo="${c.dataset.campo}"]`)], i = col.indexOf(c);
+        const ant = ultimaCaixa[c.dataset.campo];
+        if (e.shiftKey && ant !== undefined && ant !== i) {
+            e.preventDefault();       // o intervalo é salvo de uma vez
+            const [a, b] = [Math.min(i, ant), Math.max(i, ant)];
+            const alvo = col.slice(a, b + 1);
+            setTimeout(() => enviarLote(c.dataset.campo, col[ant].checked ? 1 : 0,
+                alvo.map(x => x.closest('tr').querySelector('.sel-linha')?.value).filter(Boolean), alvo), 0);
+        }
+        ultimaCaixa[c.dataset.campo] = i;
+    }
+});
+async function enviarLote(campo, valor, ids, caixas){
+    const dados = new FormData();
+    dados.append('csrf_token', '{{ csrf_token() }}'); dados.append('campo', campo); dados.append('valor', valor);
+    if (ids === null) { dados.append('todos', '1'); for (const [k, v] of Object.entries(FILTROS)) dados.append('f_' + k, v || ''); }
+    else dados.append('ids', ids.join(','));
+    const barra = document.getElementById('lote-barra'); if (barra) barra.classList.add('salvando');
+    try {
+        const r = await fetch(LOTE_URL, {method: 'POST', body: dados, headers: {'X-Requested-With': 'fetch'}});
+        const j = await r.json();
+        if (!r.ok || !j.ok) throw new Error(j.erro || '');
+        (caixas || []).forEach(x => { x.checked = !!valor; x.classList.add('salvo'); setTimeout(() => x.classList.remove('salvo'), 1200); });
+        return j;
+    } catch (e) { alert('Não foi possível salvar. ' + (e.message || 'Recarregue a página e tente de novo.')); }
+    finally { if (barra) barra.classList.remove('salvando'); }
+}
+async function marcarLote(campo, valor){
+    const nome = campo === 'mtr' ? 'MTR' : 'Em turma';
+    if (loteTodos) {
+        const total = (+document.getElementById('lote-barra').dataset.total).toLocaleString('pt-BR');
+        if (!confirm(`${valor ? 'Marcar' : 'Desmarcar'} ${nome} em todos os ${total} leads${Object.values(FILTROS).some(Boolean) ? ' do filtro' : ''}?`)) return;
+        const j = await enviarLote(campo, valor, null, null);
+        if (j) location.reload();
+        return;
+    }
+    const sel = linhasSel().filter(c => c.checked);
+    if (!sel.length) return;
+    const caixas = sel.map(c => c.closest('tr').querySelector(`.caixa[data-campo="${campo}"]`));
+    await enviarLote(campo, valor, sel.map(c => c.value), caixas);
 }
 
 async function salvar(el, valor){
