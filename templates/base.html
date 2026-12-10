@@ -14,7 +14,6 @@
         {% if g.user %}
             <a href="{{ url_for('painel') }}">Projetos</a>
             {% if g.user.admin %}<a href="{{ url_for('usuarios') }}" class="nav-usuarios">Usuários{% if contas_pendentes %}<span class="nav-badge">{{ contas_pendentes }}</span>{% endif %}</a>{% endif %}
-            <span class="nav-conta" title="{{ g.user.email }}">{% if g.user.foto %}<img src="{{ g.user.foto }}" alt="" referrerpolicy="no-referrer">{% endif %}{{ g.user.nome.split(' ')[0] }}</span>
             <form method="post" action="{{ url_for('sair') }}" class="inline">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button class="link-btn" type="submit">Sair</button>
