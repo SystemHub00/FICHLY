@@ -218,7 +218,7 @@
             <td class="nw">{{ i.cpf|fmt_cpf }}</td><td>{{ i.genero }}</td><td>{{ i.curso }}</td>
             <td class="nw"><a href="https://wa.me/55{{ i.telefone }}" target="_blank" rel="noopener">{{ i.telefone|fmt_tel }}</a></td>
             <td class="nw">{{ i.cep }}</td><td>{{ i.email }}</td><td>{{ i.local }}</td><td class="nw">{{ i.data_inicio }}</td>
-            <td class="nw">{{ i.horario }}</td><td class="nw">{{ i.turma }}</td>
+            <td class="nw">{{ i.horario }}</td><td class="nw" title="{{ i.turma }}">{{ i.turma|codigo_turma }}</td>
             <td>{{ i.dias_aula }}</td><td class="nw">{{ i.nascimento }}</td>
         </tr>
         {% endfor %}
