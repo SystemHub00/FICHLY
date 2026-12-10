@@ -804,6 +804,19 @@ app.jinja_env.filters["milhar"] = lambda n: f"{int(n or 0):,}".replace(",", ".")
 
 
 _DOMINIOS = {}     # cache host → slug
+DOMINIO_PLATAFORMA = os.environ.get("FICHLY_DOMINIO", "fichly.org").strip().lower()
+
+
+@app.before_request
+def ir_para_dominio_principal():
+    """Quem abre o endereço antigo (…onrender.com) vai para https://fichly.org, com o mesmo caminho.
+    O endpoint de leads (/api/) continua aceitando o endereço antigo, para não quebrar planilhas já ligadas."""
+    host = (request.host or "").split(":")[0].lower()
+    if (DOMINIO_PLATAFORMA and host.endswith(".onrender.com") and request.method in ("GET", "HEAD")
+            and not request.path.startswith(("/api/", "/static/"))):
+        qs = request.query_string.decode()
+        return redirect(f"https://{DOMINIO_PLATAFORMA}{request.path}" + (f"?{qs}" if qs else ""), code=301)
+    return None
 
 
 @app.before_request
@@ -811,7 +824,8 @@ def servir_dominio_proprio():
     """Quem abre o domínio próprio de uma ficha cai direto nela. A plataforma (login, painel)
     não abre por esse domínio — só a ficha, as páginas dela, os arquivos e o logo."""
     host = (request.host or "").split(":")[0].lower()
-    if not host or host in ("localhost", "127.0.0.1") or host.endswith(".onrender.com") \
+    if not host or host in ("localhost", "127.0.0.1", DOMINIO_PLATAFORMA, "www." + DOMINIO_PLATAFORMA) \
+            or host.endswith(".onrender.com") \
             or host == os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").lower():
         return None
     salvo = _DOMINIOS.get(host)
@@ -928,6 +942,12 @@ def destaque(texto):
     return Markup(re.sub(r"\*(.+?)\*", r'<span class="hero-title-accent">\1</span>', seguro))
 
 
+def codigo_turma(turma):
+    """'26/PEDI 006 - PEDICURE' → '26/PEDI 006' (só o código da turma)."""
+    t = (turma or "").strip()
+    return t.split(" - ", 1)[0].strip(" -") if " - " in t or t.endswith("-") else t
+
+
 def fmt_cpf(cpf):
     c = re.sub(r"\D", "", cpf or "")
     return f"{c[:3]}.{c[3:6]}.{c[6:9]}-{c[9:]}" if len(c) == 11 else (cpf or "")
@@ -945,6 +965,7 @@ def fmt_tel(tel):
 app.jinja_env.filters["destaque"] = destaque
 app.jinja_env.filters["fmt_data"] = fmt_data
 app.jinja_env.filters["fmt_cpf"] = fmt_cpf
+app.jinja_env.filters["codigo_turma"] = lambda t: codigo_turma(t)
 app.jinja_env.filters["fmt_tel"] = fmt_tel
 app.jinja_env.filters["dt"] = lambda d: d.strftime("%d/%m/%Y %H:%M") if d else ""
 
@@ -1181,7 +1202,7 @@ def normalizar_dominio(txt):
 
 
 def hosts_da_plataforma():
-    hosts = {"localhost", "127.0.0.1"}
+    hosts = {"localhost", "127.0.0.1", DOMINIO_PLATAFORMA, "www." + DOMINIO_PLATAFORMA}
     for h in (request.host, os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")):
         if h:
             hosts.add(h.split(":")[0].lower())
@@ -3546,7 +3567,7 @@ def gerar_csv_leads(pr):
                "LOCAL DO CURSO", "DATA DE INÍCIO", "HORÁRIO", "TURMA", "Dias De Aula", "NASCIMENTO"]
         linha = lambda i, _p: [i.obs or "", data_(i), i.nome, sim(i.em_turma), sim(i.mtr), fmt_cpf(i.cpf), i.genero,
                                i.curso, fmt_tel(i.telefone), i.cep, i.email, i.local, i.data_inicio, i.horario,
-                               i.turma or "", i.dias_aula, i.nascimento]
+                               codigo_turma(i.turma), i.dias_aula, i.nascimento]
     elif aba == "portal":
         q = ordem_planilha(q_unicos(base).filter(Inscricao.mtr.is_(True)))
         cab = ["DATA", "ALUNO", "LOGIN", "SENHA", "CURSO", "TURMA", "LOCAL", "VISUALIZAÇÃO", "FREQUÊNCIA",
