@@ -2314,8 +2314,10 @@ def base_leads(pr, f):
         if len(dig) >= 10 and not re.search(r"[A-Za-zÀ-ÿ@]", f["q"]):
             # CPF ou telefone completo: busca exata pelos índices (rápida mesmo com 1 milhão de leads)
             return q.filter(or_(Inscricao.cpf == dig, Inscricao.telefone == dig))
-        cond = [Inscricao.nome.ilike(f"%{f['q']}%"), Inscricao.protocolo.ilike(f"%{f['q']}%"),
-                Inscricao.email.ilike(f"%{f['q']}%")]
+        termo = f"%{f['q']}%"
+        cond = [Inscricao.nome.ilike(termo), Inscricao.protocolo.ilike(termo), Inscricao.email.ilike(termo),
+                Inscricao.curso.ilike(termo), Inscricao.turma.ilike(termo), Inscricao.local.ilike(termo),
+                Inscricao.obs.ilike(termo), Inscricao.bairro.ilike(termo)]
         if dig:
             cond += [Inscricao.cpf.like(f"%{dig}%"), Inscricao.telefone.like(f"%{dig}%")]
         q = q.filter(or_(*cond))
