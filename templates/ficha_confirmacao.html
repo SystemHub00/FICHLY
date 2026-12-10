@@ -7,8 +7,8 @@
     <meta name="robots" content="noindex, nofollow">
     <meta name="theme-color" content="{{ pal.hex }}">
     {% include "_ficha_estilo.html" %}
-    {% if ficha.pixel_codigo %}
-    {{ ficha.pixel_codigo|safe }}
+    {% include "_pixel.html" %}
+    {% if ficha.pixel_codigo or ficha.pixel_meta_id %}
     <script>try{if(window.fbq)fbq('track','Lead');if(window.gtag)gtag('event','generate_lead');if(window.ttq)ttq.track('SubmitForm');}catch(e){}</script>
     {% endif %}
 </head>
