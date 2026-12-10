@@ -183,6 +183,12 @@
     <div class="kpi"><div class="kpi-nome">Leads de hoje</div><div class="kpi-valor">{{ res.hoje|milhar }}</div></div>
 </div>
 <div class="form-card tabela-card">
+    <div class="busca-rapida" id="busca-rapida" {{ '' if f.q else 'hidden' }}>
+        <span>🔍</span>
+        <input type="search" id="busca-rapida-campo" value="{{ f.q }}" placeholder="Procurar em todas as matrículas: nome, CPF, WhatsApp, curso, turma, local, OBS…" autocomplete="off">
+        <span class="busca-rapida-n">{% if f.q %}{{ (pag.total if pag else 0)|milhar }} encontrado(s){% endif %}</span>
+        <button type="button" onclick="fecharBusca()" title="Fechar (Esc)">✕</button>
+    </div>
 
     {% if not leads %}{{ vazio() }}{% else %}
     {{ paginacao() }}
@@ -604,6 +610,52 @@ async function escolherObs(sel){
         salvar(sel, j.nome);
     } catch (e) { alert(e.message && e.message !== 'erro' ? e.message : 'Não foi possível criar a observação.'); sel.value = sel.dataset.anterior || ''; }
 }
+
+/* ── Ctrl + F nas Matrículas: procura em TODAS as linhas (não só nas carregadas) ── */
+(function(){
+    const barra = document.getElementById('busca-rapida'); if (!barra) return;
+    const campo = document.getElementById('busca-rapida-campo');
+    let tm;
+    function buscar(){
+        const u = new URL(location.href);
+        const v = campo.value.trim();
+        if (v) u.searchParams.set('q', v); else u.searchParams.delete('q');
+        u.searchParams.delete('pag'); u.searchParams.delete('fim'); u.searchParams.set('busca', '1');
+        location.replace(u.toString());
+    }
+    window.fecharBusca = function(){
+        if (new URL(location.href).searchParams.get('q')) { campo.value = ''; buscar(); }
+        else barra.hidden = true;
+    };
+    document.addEventListener('keydown', e => {
+        if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
+            e.preventDefault(); barra.hidden = false; campo.focus(); campo.select();
+        } else if (e.key === 'Escape' && document.activeElement === campo) { e.preventDefault(); fecharBusca(); }
+    });
+    campo.addEventListener('input', () => { clearTimeout(tm); tm = setTimeout(buscar, 600); });
+    campo.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); clearTimeout(tm); buscar(); } });
+    if (new URL(location.href).searchParams.get('busca') === '1') {      // depois de procurar: cursor continua no campo
+        barra.hidden = false; campo.focus(); const n = campo.value.length; campo.setSelectionRange(n, n);
+        barra.scrollIntoView({block: 'center'});
+    }
+    // destaca o termo nas células de texto
+    const termo = campo.value.trim();
+    if (termo) {
+        const re = new RegExp(termo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+        const marcar = raiz => raiz.querySelectorAll('.tabela-matriculas tbody td').forEach(td => {
+            if (td.querySelector('input, select') || td.dataset.marcado) return;
+            const w = document.createTreeWalker(td, NodeFilter.SHOW_TEXT); const nos = [];
+            while (w.nextNode()) if (re.test(w.currentNode.nodeValue)) nos.push(w.currentNode);
+            nos.forEach(no => { const s = document.createElement('span');
+                s.innerHTML = no.nodeValue.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'})[c]).replace(re, m => `<mark>${m}</mark>`);
+                no.replaceWith(s); });
+            td.dataset.marcado = '1';
+        });
+        marcar(document);
+        const corpoTab = document.querySelector('.tabela-matriculas tbody');
+        if (corpoTab) new MutationObserver(() => marcar(document)).observe(corpoTab, {childList: true});
+    }
+})();
 
 /* ── Rolagem infinita (para baixo e para cima) + "Ir para a última" ──────── */
 document.querySelectorAll('.rolagem-dados').forEach(dd => {
