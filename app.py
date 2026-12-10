@@ -944,8 +944,9 @@ def destaque(texto):
 
 def codigo_turma(turma):
     """'26/PEDI 006 - PEDICURE' → '26/PEDI 006' (só o código da turma)."""
-    t = (turma or "").strip()
-    return t.split(" - ", 1)[0].strip(" -") if " - " in t or t.endswith("-") else t
+    t = re.sub(r"\s+", " ", (turma or "").replace("\u00a0", " ")).strip(" -–—")
+    t = re.split(r"\s+[-–—]\s*|\s*[-–—]\s+", t, maxsplit=1)[0]    # corta no "-" que separa código e curso
+    return re.sub(r"\s+", " ", re.sub(r"[-–—]", " ", t)).strip()      # nenhum "-" na turma
 
 
 def fmt_cpf(cpf):
