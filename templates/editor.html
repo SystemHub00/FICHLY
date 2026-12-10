@@ -296,10 +296,18 @@
     <!-- BLOCO 5: PIXEL (só depois que a ficha existe) -->
     <div class="form-card" style="margin-top:24px;">
         <div class="card-title"><span class="step-badge">5</span> Pixel de rastreamento</div>
-        <p class="card-desc">Cole aqui o código do pixel (Meta/Facebook, Google Ads, Google Analytics, TikTok…) do jeito que a plataforma de anúncios entrega.
-            Ele é carregado na ficha pública e na página de inscrição concluída, onde também é disparado o evento de <strong>Lead</strong>.</p>
+        <p class="card-desc">Para a Meta, basta o número do pixel. Para outras plataformas (Google Ads, Google Analytics, TikTok…), cole o código como elas entregam.
+            Tudo é carregado na ficha pública e na página de inscrição concluída, onde também é disparado o evento de <strong>Lead</strong>.</p>
+        <div class="field full {% if erros.get('pixel_meta_id') %}error{% endif %}">
+            <label for="pixel_meta_id">ID do Pixel da Meta (Facebook/Instagram) <span style="font-weight:400;color:var(--muted)">(opcional)</span></label>
+            <input type="text" id="pixel_meta_id" name="pixel_meta_id" inputmode="numeric" maxlength="24" autocomplete="off"
+                   placeholder="Ex.: 1099861115952830" value="{{ fd.get('pixel_meta_id','') }}" style="max-width:320px;font-family:ui-monospace,Menlo,Consolas,monospace;">
+            {% if erros.get('pixel_meta_id') %}<span class="error-text">{{ erros['pixel_meta_id'] }}</span>
+            {% else %}<div class="helper">Basta o número do pixel: a Fichly monta o código da Meta sozinha (PageView na ficha e Lead na inscrição concluída).
+                Ele fica no Gerenciador de Eventos da Meta → Fontes de dados.</div>{% endif %}
+        </div>
         <div class="field full {% if erros.get('pixel_codigo') %}error{% endif %}">
-            <label for="pixel_codigo">Código do pixel <span style="font-weight:400;color:var(--muted)">(opcional)</span></label>
+            <label for="pixel_codigo">Ou cole o código completo <span style="font-weight:400;color:var(--muted)">(Google, TikTok, outros — opcional)</span></label>
             <textarea id="pixel_codigo" name="pixel_codigo" spellcheck="false" maxlength="20000"
                       style="min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem;"
                       placeholder="<!-- Meta Pixel Code -->&#10;<script>&#10;!function(f,b,e,v,n,t,s){...}&#10;fbq('init', '000000000000000');&#10;fbq('track', 'PageView');&#10;</script>">{{ fd.get('pixel_codigo','') }}</textarea>
