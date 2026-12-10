@@ -2011,12 +2011,13 @@ def link_publico(pr):
 
 
 def links_publicos_ficha(ficha):
-    """Links da plataforma (sem login, só visualização) do Dashboard e da Lista de leads desta ficha."""
+    """Links da plataforma (sem login, só visualização) do Dashboard e da Lista de leads do PROJETO inteiro
+    (todas as fichas do projeto, não só esta)."""
     c = link_publico(ficha.projeto)
     if not c:
         return None, None
-    return (url_for("leads_compartilhado", token=c.token, aba="dashboard", ficha=ficha.id, _external=True),
-            url_for("leads_compartilhado", token=c.token, aba="filtradas", ficha=ficha.id, _external=True))
+    return (url_for("leads_compartilhado", token=c.token, aba="dashboard", _external=True),
+            url_for("leads_compartilhado", token=c.token, aba="filtradas", _external=True))
 
 
 def link_ficha(ficha):
