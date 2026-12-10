@@ -271,6 +271,7 @@ class Ficha(db.Model):
     destaque_texto = db.Column(db.Text, default="")
     proximos_passos = db.Column(db.Text, default="")
     cor = db.Column(db.String(7), default=DEFAULT_COLOR)
+    pixel_meta_id = db.Column(db.String(20))      # só o número do Pixel da Meta (a Fichly monta o código)
     pixel_codigo = db.Column(db.Text)             # pixel de rastreamento (Meta, Google, TikTok...) — só no editar
 
     idade_minima = db.Column(db.Integer, default=16)
@@ -424,6 +425,7 @@ MIGRACOES = [
     ("inscricoes", "unico", "BOOLEAN"),
     ("projetos", "vagas_cursos_json", "TEXT"),
     ("fichas", "pixel_codigo", "TEXT"),
+    ("fichas", "pixel_meta_id", "VARCHAR(20)"),
     ("fichas", "emojis_json", "TEXT"),
     ("fichas", "dominio", "VARCHAR(253)"),
     ("usuarios", "status", "VARCHAR(12)"),
@@ -1216,6 +1218,7 @@ def ficha_para_form(ficha):
         "inscricoes_abertas": bool(ficha.inscricoes_abertas),
         "locais": ficha.locais or [{}], "turmas": ficha.turmas or [{}],
         "pixel_codigo": ficha.pixel_codigo or "",
+        "pixel_meta_id": ficha.pixel_meta_id or "",
         "dominio": ficha.dominio or "",
         "emojis": ficha.emojis,
     }
@@ -1919,11 +1922,16 @@ def editar_ficha(fid):
         return render_editor(ficha_para_form(ficha), ficha=ficha)
     fd = ler_formulario_editor(request)
     fd["pixel_codigo"] = request.form.get("pixel_codigo", "").strip()
+    fd["pixel_meta_id"] = re.sub(r"[\s.\-]", "", request.form.get("pixel_meta_id", ""))
+    if not fd["pixel_meta_id"] and re.fullmatch(r"\d{10,20}", re.sub(r"\s", "", fd["pixel_codigo"])):
+        fd["pixel_meta_id"], fd["pixel_codigo"] = re.sub(r"\s", "", fd["pixel_codigo"]), ""   # colou só o número no campo de código
     fd["dominio"] = normalizar_dominio(request.form.get("dominio", ""))
     erros = validar_editor(fd, ficha_atual=ficha)
     erro_dom = validar_dominio(fd["dominio"], ficha)
     if erro_dom:
         erros["dominio"] = erro_dom
+    if fd["pixel_meta_id"] and not re.fullmatch(r"\d{10,20}", fd["pixel_meta_id"]):
+        erros["pixel_meta_id"] = "O ID do Pixel da Meta tem só números (ex.: 1099861115952830)."
     if len(fd["pixel_codigo"]) > MAX_PIXEL:
         erros["pixel_codigo"] = f"Código muito grande (máximo {MAX_PIXEL // 1000} mil caracteres)."
     try:
@@ -1939,6 +1947,7 @@ def editar_ficha(fid):
 
     aplicar_na_ficha(ficha, fd)
     ficha.pixel_codigo = fd["pixel_codigo"] or None
+    ficha.pixel_meta_id = fd["pixel_meta_id"] or None
     ficha.dominio = fd["dominio"] or None
     _DOMINIOS.clear()
     for n, novo in ((1, logo1), (2, logo2)):
