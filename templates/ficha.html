@@ -10,9 +10,7 @@
     {% if ficha.logo1 %}<meta property="og:image" content="{{ url_for('logo', fid=ficha.id, n=1, _external=True) }}">{% endif %}
     <meta name="theme-color" content="{{ pal.hex }}">
     {% include "_ficha_estilo.html" %}
-    {% if ficha.pixel_codigo %}
-    {{ ficha.pixel_codigo|safe }}
-    {% endif %}
+    {% include "_pixel.html" %}
 </head>
 <body>
     {% include "_ficha_header.html" %}
