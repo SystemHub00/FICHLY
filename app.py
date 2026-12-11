@@ -2703,7 +2703,9 @@ def render_leads(pr, comp=None):
 
 CAMPOS_BOOL = ("em_turma", "mtr", "ava_contato", "ava_pit7", "ava_pitv", "ava_visualizacao")
 CAMPOS_PESSOA = ("nome", "genero", "cpf", "nascimento", "telefone", "email", "cep", "bairro", "como_conheceu",
-                 "endereco_aluno")
+                 "endereco_aluno", "criado_em", "local", "curso", "turma", "dias_aula", "horario", "data_inicio",
+                 "encerramento", "endereco_curso")
+CAMPOS_TEXTO_LIVRE = {"local": 300, "curso": 200, "turma": 300, "dias_aula": 120, "horario": 80, "endereco_curso": 500}
 
 
 def validar_campo_pessoa(campo, valor):
@@ -2752,6 +2754,30 @@ def validar_campo_pessoa(campo, valor):
         return v[:255], v[:255]
     if campo == "endereco_aluno":
         return v[:300] or None, v[:300]
+    if campo == "criado_em":
+        d = None
+        for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y"):
+            try:
+                d = datetime.strptime(v, fmt)
+                break
+            except ValueError:
+                pass
+        if not d:
+            raise ValueError("Data inválida. Use dd/mm/aaaa hh:mm.")
+        return d, d.strftime("%d/%m/%Y %H:%M")
+    if campo in ("data_inicio", "encerramento"):
+        if v:
+            try:
+                datetime.strptime(v, "%d/%m/%Y")
+            except ValueError:
+                raise ValueError("Data inválida. Use dd/mm/aaaa.")
+        return v or None, v
+    if campo == "curso":
+        if not v:
+            raise ValueError("Informe o curso.")
+        return v[:200], v[:200]
+    if campo in CAMPOS_TEXTO_LIVRE:
+        return v[:CAMPOS_TEXTO_LIVRE[campo]] or None, v[:CAMPOS_TEXTO_LIVRE[campo]]
     raise ValueError("Campo não pode ser editado.")
 
 
@@ -2766,13 +2792,16 @@ def salvar_lead(pr, iid):
                 gravar, exibir = validar_campo_pessoa(campo, fm.get(campo))
             except ValueError as exc:
                 return {"ok": False, "erro": str(exc)}, 400
-            antigo = insc.cpf
+            antigo_cpf, antigo_curso = insc.cpf, insc.curso
             setattr(insc, campo, gravar)
             insc.status_em = agora()
             db.session.commit()
-            if campo == "cpf" and antigo != gravar:
-                recalcular_grupo(insc.projeto_id, antigo, insc.curso)
+            if campo == "cpf" and antigo_cpf != gravar:
+                recalcular_grupo(insc.projeto_id, antigo_cpf, insc.curso)
                 recalcular_grupo(insc.projeto_id, gravar, insc.curso)
+            if campo == "curso" and antigo_curso != gravar:      # muda o par CPF + curso das Filtradas
+                recalcular_grupo(insc.projeto_id, insc.cpf, antigo_curso)
+                recalcular_grupo(insc.projeto_id, insc.cpf, gravar)
             invalidar_cache(pr.id)
             return {"ok": True, "valor": gravar, "exibir": exibir}
     if "obs" in fm:
