@@ -137,7 +137,7 @@
        data-campo="{{ campo }}" onchange="salvar(this, this.value)" {% if lista %}list="{{ lista }}"{% endif %} {{ 'readonly' if not pode_editar }}>
 {% endmacro %}
 
-{% macro cel(i, campo, exibir, classe='') %}<td class="{{ classe }}{{ ' cel-edit' if pode_editar }}" {% if pode_editar %}data-campo="{{ campo }}" data-valor="{{ i[campo] or '' }}" data-url="{{ link_lead(i.id) }}"{% endif %}>{{ exibir }}</td>{% endmacro %}
+{% macro cel(i, campo, exibir, classe='', valor=none) %}<td class="{{ classe }}{{ ' cel-edit' if pode_editar }}" {% if pode_editar %}data-campo="{{ campo }}" data-valor="{{ (valor if valor is not none else i[campo]) or '' }}" data-url="{{ link_lead(i.id) }}"{% endif %}>{{ exibir }}</td>{% endmacro %}
 
 {% macro tabela_inscricoes(leads) %}
 {% if not leads %}{{ vazio() }}{% else %}
@@ -146,12 +146,12 @@
     <thead><tr>{% for nome, w in COLS_INSCR %}<th style="width:{{ w }}px">{{ nome }}</th>{% endfor %}</tr></thead>
     <tbody>
     {% for i in leads %}
-    <tr><td class="nw">{{ i.criado_em|dt }}</td><td class="nw sub">{{ i.protocolo }}</td>
+    <tr>{{ cel(i, 'criado_em', i.criado_em|dt, 'nw', i.criado_em.strftime('%d/%m/%Y %H:%M') if i.criado_em else '') }}<td class="nw sub">{{ i.protocolo }}</td>
         {{ cel(i, 'nome', i.nome, 'nw negrito') }}{{ cel(i, 'genero', i.genero) }}{{ cel(i, 'cpf', i.cpf|fmt_cpf, 'nw') }}
         {{ cel(i, 'nascimento', i.nascimento, 'nw') }}{{ cel(i, 'telefone', i.telefone|fmt_tel, 'nw') }}{{ cel(i, 'email', i.email) }}
         {{ cel(i, 'cep', i.cep, 'nw') }}{{ cel(i, 'bairro', i.bairro) }}
-        <td>{{ i.local }}</td><td>{{ i.curso }}</td><td>{{ i.turma }}</td><td>{{ i.dias_aula }}</td><td class="nw">{{ i.horario }}</td>
-        <td class="nw">{{ i.data_inicio }}</td><td class="nw">{{ i.encerramento }}</td><td class="sub">{{ i.endereco_curso }}</td>
+        {{ cel(i, 'local', i.local) }}{{ cel(i, 'curso', i.curso) }}{{ cel(i, 'turma', i.turma) }}{{ cel(i, 'dias_aula', i.dias_aula) }}{{ cel(i, 'horario', i.horario, 'nw') }}
+        {{ cel(i, 'data_inicio', i.data_inicio, 'nw') }}{{ cel(i, 'encerramento', i.encerramento, 'nw') }}{{ cel(i, 'endereco_curso', i.endereco_curso, 'sub') }}
         {{ cel(i, 'como_conheceu', i.como_conheceu) }}{{ cel(i, 'endereco_aluno', i.endereco_aluno, 'sub') }}</tr>
     {% endfor %}
     </tbody>
